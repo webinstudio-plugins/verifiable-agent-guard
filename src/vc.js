@@ -7,18 +7,29 @@
  * `spend_limit_usd`, `pii_allowed`, `allowed_scopes`) are committed into an HKDF-salted Merkle
  * root. Agents disclose ONLY the minimum required policy attributes with Merkle inclusion proofs
  * and a holder-signed challenge-bound Verifiable Presentation.
+ *
+ * Supports Cloudflare KV (`TELEMETRY_KV`) for persistent Authority DID stability and cross-isolate
+ * revocation enforcement, while remaining 100% self-contained in memory during unit tests.
  */
 
 import {
   buildSaltedClaimMerkleTree,
+  bytesToHex,
+  deriveT3nAlias,
+  didKeyToPublicKeyBytes,
   extractMerkleProof,
   generateEd25519Identity,
+  importEd25519PrivateKeyFromJwk,
+  importEd25519PublicKeyFromDid,
   randomId,
   resolveDidDocument,
   signCanonicalObject,
   verifyCanonicalObjectSignature,
   verifyClaimMerkleProof,
 } from "./crypto.js";
+
+const AUTHORITY_KV_KEY = "vag:authority:demo:v1";
+const REVOKED_KV_PREFIX = "vag:revoked:";
 
 export const SENSITIVE_PII_CLAIM_KEYS = new Set([
   "principal_email",
@@ -38,17 +49,74 @@ export const DEFAULT_DISCLOSABLE_POLICY_KEYS = [
   "jurisdiction",
 ];
 
-// Ephemeral authority keypair initialized once per Worker isolate (self-certifying via did:key)
-let cachedAuthorityPromise = null;
+// Cached authority identity per isolate (hydrated from TELEMETRY_KV when bound)
+let cachedAuthority = null;
+let cachedAuthorityFromKv = false;
 
-// In-isolate instant revocation registry (augmented by portable signed revocation receipts)
+// In-isolate instant revocation registry (augmented by KV + portable signed revocation receipts)
 const revokedCredentialMap = new Map();
 
-export async function getAuthorityIdentity() {
-  if (!cachedAuthorityPromise) {
-    cachedAuthorityPromise = generateEd25519Identity();
+async function hydrateIdentityFromJwk(stored) {
+  const privateKey = await importEd25519PrivateKeyFromJwk(stored.privateKeyJwk);
+  const publicKey = await importEd25519PublicKeyFromDid(stored.did);
+  const rawPublicKey = didKeyToPublicKeyBytes(stored.did);
+  const t3nAlias = stored.t3nAlias || (await deriveT3nAlias(rawPublicKey));
+  return {
+    did: stored.did,
+    t3nAlias,
+    publicKeyMultibase: stored.did.slice("did:key:".length),
+    publicKeyHex: bytesToHex(rawPublicKey),
+    publicKeyJwk: stored.publicKeyJwk,
+    privateKeyJwk: stored.privateKeyJwk,
+    keyPair: { publicKey, privateKey },
+  };
+}
+
+/**
+ * Returns the canonical Ed25519 Authority identity. When `env.TELEMETRY_KV` is bound,
+ * generates once and persists in Cloudflare KV so the Authority `did:key` and `did:t3n`
+ * remain stable across all global edge isolates and cold starts.
+ */
+export async function getAuthorityIdentity(env = null) {
+  const kv = env?.TELEMETRY_KV;
+  if (cachedAuthority && (!kv || cachedAuthorityFromKv)) {
+    return cachedAuthority;
   }
-  return cachedAuthorityPromise;
+
+  if (kv) {
+    try {
+      const existing = await kv.get(AUTHORITY_KV_KEY, "json");
+      if (existing?.did && existing?.privateKeyJwk) {
+        cachedAuthority = await hydrateIdentityFromJwk(existing);
+        cachedAuthorityFromKv = true;
+        return cachedAuthority;
+      }
+    } catch {
+      // Fall through to generate fresh authority identity
+    }
+  }
+
+  const fresh = await generateEd25519Identity();
+  cachedAuthority = fresh;
+
+  if (kv) {
+    try {
+      await kv.put(
+        AUTHORITY_KV_KEY,
+        JSON.stringify({
+          did: fresh.did,
+          t3nAlias: fresh.t3nAlias,
+          publicKeyJwk: fresh.publicKeyJwk,
+          privateKeyJwk: fresh.privateKeyJwk,
+          createdAt: new Date().toISOString(),
+        })
+      );
+      cachedAuthorityFromKv = true;
+    } catch {
+      cachedAuthorityFromKv = false;
+    }
+  }
+  return fresh;
 }
 
 export function getRevocationRegistrySnapshot() {
@@ -59,8 +127,27 @@ export function isRevokedInRegistry(credentialId) {
   return revokedCredentialMap.has(credentialId);
 }
 
+export async function isRevokedPersisted(credentialId, env = null) {
+  if (!credentialId) return false;
+  if (revokedCredentialMap.has(credentialId)) return true;
+  const kv = env?.TELEMETRY_KV;
+  if (!kv) return false;
+  try {
+    const val = await kv.get(`${REVOKED_KV_PREFIX}${credentialId}`, "json");
+    if (val && val.credentialId === credentialId) {
+      revokedCredentialMap.set(credentialId, val);
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export function clearRevocationRegistryForTests() {
   revokedCredentialMap.clear();
+  cachedAuthority = null;
+  cachedAuthorityFromKv = false;
 }
 
 /**
@@ -75,8 +162,8 @@ function stripProof(doc) {
 /**
  * Issues a real W3C VC v2.0 Autonomous Agent Delegation Credential with zero raw PII on-wire.
  */
-export async function issueAgentCredential(options = {}, customAuthority = null) {
-  const authority = customAuthority || (await getAuthorityIdentity());
+export async function issueAgentCredential(options = {}, customAuthority = null, env = null) {
+  const authority = customAuthority || (await getAuthorityIdentity(env));
   const holder = options.holderIdentity || (await generateEd25519Identity());
 
   const now = new Date();
@@ -169,7 +256,6 @@ export async function issueAgentCredential(options = {}, customAuthority = null)
     },
   };
 
-  // Client/holder-only local wallet vault containing raw values, HKDF salts & Merkle proofs
   const merkleProofs = {};
   for (const key of merkleTree.sortedKeys) {
     merkleProofs[key] = extractMerkleProof(merkleTree, key);
@@ -204,14 +290,18 @@ export async function issueAgentCredential(options = {}, customAuthority = null)
 }
 
 /**
- * Revokes a credential in the live isolate registry AND produces a cryptographically signed
- * portable Revocation Receipt verifiable across stateless edge isolates.
+ * Revokes a credential in the live isolate registry + Cloudflare KV AND produces a
+ * cryptographically signed portable Revocation Receipt verifiable across stateless isolates.
  */
-export async function revokeCredential({ credentialId, reason = "PRINCIPAL_REVOKED_DELEGATION" }, customAuthority = null) {
+export async function revokeCredential(
+  { credentialId, reason = "PRINCIPAL_REVOKED_DELEGATION" },
+  customAuthority = null,
+  env = null
+) {
   if (!credentialId || typeof credentialId !== "string") {
     throw new Error("credentialId is required");
   }
-  const authority = customAuthority || (await getAuthorityIdentity());
+  const authority = customAuthority || (await getAuthorityIdentity(env));
   const revokedAt = new Date().toISOString();
   const unsignedReceipt = {
     type: "CredentialRevocationReceipt",
@@ -233,6 +323,16 @@ export async function revokeCredential({ credentialId, reason = "PRINCIPAL_REVOK
   };
 
   revokedCredentialMap.set(credentialId, revocationProof);
+  if (env?.TELEMETRY_KV) {
+    try {
+      await env.TELEMETRY_KV.put(
+        `${REVOKED_KV_PREFIX}${credentialId}`,
+        JSON.stringify(revocationProof)
+      );
+    } catch {
+      // Portable revocationProof still protects callers even if KV write fails
+    }
+  }
   return revocationProof;
 }
 
@@ -255,6 +355,7 @@ export async function verifyAgentCredential({
   revokedIds = [],
   revocationProof = null,
   nowIso = null,
+  env = null,
 }) {
   const checks = [];
   const reasons = [];
@@ -313,11 +414,11 @@ export async function verifyAgentCredential({
   });
   if (!temporalValid) reasons.push(notExpiredOk ? "CREDENTIAL_NOT_YET_VALID" : "CREDENTIAL_EXPIRED");
 
-  // 4. Revocation Check (live registry + caller revokedIds + cryptographic revocationProof)
+  // 4. Revocation Check (live registry + persistent KV + caller revokedIds + cryptographic revocationProof)
   const listedRevoked = Array.isArray(revokedIds) && revokedIds.includes(credentialId);
-  const registryRevoked = isRevokedInRegistry(credentialId);
+  const registryOrKvRevoked = await isRevokedPersisted(credentialId, env);
   const proofRevoked = revocationProof ? await verifyRevocationProof(revocationProof, credentialId) : false;
-  const isRevoked = listedRevoked || registryRevoked || proofRevoked;
+  const isRevoked = listedRevoked || registryOrKvRevoked || proofRevoked;
   checks.push({
     name: "revocation_status",
     passed: !isRevoked,
@@ -360,8 +461,6 @@ export async function verifyAgentCredential({
 
 /**
  * Generates a Zero-PII Selective Disclosure Verifiable Presentation signed by the Agent Holder.
- * Only `discloseKeys` are revealed alongside their HKDF salts & Merkle inclusion proofs;
- * all remaining claims (including owner email, tax ID, legal name) remain cryptographically hidden.
  */
 export async function createSelectivePresentation({
   credential,
@@ -403,7 +502,6 @@ export async function createSelectivePresentation({
   const nonce = challenge || randomId("nonce", 12);
   const created = new Date().toISOString();
 
-  // Compute verifiable predicate summary derived strictly from disclosed policy attributes
   const predicates = {
     kybVerified: disclosedClaims.is_kyb_verified === true,
     spendLimitUsd: typeof disclosedClaims.spend_limit_usd === "number" ? disclosedClaims.spend_limit_usd : null,
@@ -459,11 +557,7 @@ export async function createSelectivePresentation({
 }
 
 /**
- * Independently verifies a Zero-PII Selective Disclosure Verifiable Presentation:
- * 1) Verifies the embedded Issuer Ed25519 VC (signature, expiry, revocation, zero-PII envelope)
- * 2) Verifies the Holder Agent's Ed25519 VP signature + challenge binding + holder == subject
- * 3) Verifies every disclosed claim's HKDF-salted Merkle inclusion proof against `claimsMerkleRoot`
- * 4) Audits zero raw PII leakage in disclosed claims
+ * Independently verifies a Zero-PII Selective Disclosure Verifiable Presentation.
  */
 export async function verifySelectivePresentation({
   presentation,
@@ -471,6 +565,7 @@ export async function verifySelectivePresentation({
   revokedIds = [],
   revocationProof = null,
   nowIso = null,
+  env = null,
 }) {
   const checks = [];
   const reasons = [];
@@ -489,6 +584,7 @@ export async function verifySelectivePresentation({
     revokedIds,
     revocationProof,
     nowIso,
+    env,
   });
   checks.push({
     name: "embedded_vc_verification",

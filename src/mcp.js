@@ -1,13 +1,15 @@
 /**
  * VerifiableAgentGuard — Live Streamable HTTP MCP Server (JSON-RPC 2.0)
  *
- * Exposes 4 real cryptographic verification & policy tools so Claude, Cursor,
- * and autonomous peer agents can verify DIDs, Ed25519 VCs, Zero-PII Selective
- * Disclosure Presentations, and deterministic firewall policies natively.
+ * Exposes 4 real cryptographic verification & policy tools + 3 read-only resources
+ * so Claude Desktop, Cursor, Terminal 3 Agent Gateway, and peer autonomous agents
+ * can verify DIDs, Ed25519 VCs, Zero-PII Selective Disclosure Presentations,
+ * deterministic firewall policies, and T3N interoperability natively.
  */
 
 import { resolveDidDocument } from "./crypto.js";
 import { authorizeAgentAction } from "./firewall.js";
+import { getT3nIntegrationStatus, syncAuditReceiptToT3nEnclave } from "./t3n-adapter.js";
 import {
   getTelemetrySnapshot,
   recordGuardDecision,
@@ -17,6 +19,7 @@ import {
 } from "./telemetry.js";
 import {
   DEFAULT_DISCLOSABLE_POLICY_KEYS,
+  getAuthorityIdentity,
   SENSITIVE_PII_CLAIM_KEYS,
   verifyAgentCredential,
   verifySelectivePresentation,
@@ -26,7 +29,7 @@ export const MCP_PROTOCOL_VERSION = "2025-03-26";
 
 export const MCP_SERVER_INFO = {
   name: "verifiable-agent-guard-mcp",
-  version: "1.0.0",
+  version: "1.1.0",
   title: "VerifiableAgentGuard — Terminal 3 Zero-PII Agent Trust MCP",
   vendor: "Webin Studio (145-65-00656)",
 };
@@ -168,8 +171,14 @@ export const MCP_RESOURCES = [
   },
   {
     uri: "t3://guard/telemetry",
-    name: "Live Agent DID & Guard Telemetry Snapshot",
-    description: "Real-time count of unique agent DIDs, verifications, shielded PII claims, and firewall blocks.",
+    name: "Live Persistent Agent DID & Guard Telemetry Snapshot",
+    description: "Persistent count of unique agent DIDs, verifications, shielded PII claims, and firewall blocks.",
+    mimeType: "application/json",
+  },
+  {
+    uri: "t3://guard/t3n-interop",
+    name: "Terminal 3 (T3N) Enclave & Tenant Maps Interop Status",
+    description: "SDK mapping (@terminal3/t3n-sdk), runtime mode, and z:<tid>:policy / z:<tid>:ledger map projections.",
     mimeType: "application/json",
   },
 ];
@@ -184,7 +193,7 @@ function jsonRpcError(id, code, message, data = undefined) {
   return { jsonrpc: "2.0", id: id ?? null, error };
 }
 
-async function executeMcpTool(name, args = {}) {
+async function executeMcpTool(name, args = {}, env = null) {
   switch (name) {
     case "t3_verify_agent_vc": {
       if (!args || typeof args.credential !== "object") {
@@ -194,8 +203,9 @@ async function executeMcpTool(name, args = {}) {
         credential: args.credential,
         revokedIds: args.revokedIds,
         revocationProof: args.revocationProof,
+        env,
       });
-      recordVcVerified({ credentialId: result.credentialId, valid: result.valid });
+      await recordVcVerified({ credentialId: result.credentialId, valid: result.valid }, env);
       return result;
     }
     case "t3_verify_selective_presentation": {
@@ -207,8 +217,9 @@ async function executeMcpTool(name, args = {}) {
         expectedChallenge: args.expectedChallenge || null,
         revokedIds: args.revokedIds,
         revocationProof: args.revocationProof,
+        env,
       });
-      recordPresentationVerified({ presentationId: result.presentationId, valid: result.valid });
+      await recordPresentationVerified({ presentationId: result.presentationId, valid: result.valid }, env);
       return result;
     }
     case "t3_check_agent_policy": {
@@ -222,8 +233,10 @@ async function executeMcpTool(name, args = {}) {
         action: args.action,
         revokedIds: args.revokedIds,
         revocationProof: args.revocationProof,
+        env,
       });
-      recordGuardDecision(result);
+      const seq = await recordGuardDecision(result, env);
+      result.t3nLedgerSync = await syncAuditReceiptToT3nEnclave(result.auditReceipt, env || {}, seq);
       return result;
     }
     case "t3_inspect_did_document": {
@@ -237,7 +250,7 @@ async function executeMcpTool(name, args = {}) {
   }
 }
 
-export async function handleMcpJsonRpc(payload) {
+export async function handleMcpJsonRpc(payload, env = null) {
   if (!payload || typeof payload !== "object" || payload.jsonrpc !== "2.0" || typeof payload.method !== "string") {
     return {
       status: 400,
@@ -247,16 +260,15 @@ export async function handleMcpJsonRpc(payload) {
 
   const { id, method, params = {} } = payload;
 
-  // Notifications have no id and expect HTTP 202 Accepted with empty body
   if (method.startsWith("notifications/") && id === undefined) {
-    recordMcpCall(method);
+    await recordMcpCall(method, null, env);
     return { status: 202, body: null };
   }
 
   try {
     switch (method) {
       case "initialize": {
-        recordMcpCall(method);
+        await recordMcpCall(method, null, env);
         return {
           status: 200,
           body: jsonRpcResult(id, {
@@ -272,11 +284,11 @@ export async function handleMcpJsonRpc(payload) {
         };
       }
       case "ping": {
-        recordMcpCall(method);
+        await recordMcpCall(method, null, env);
         return { status: 200, body: jsonRpcResult(id, { ok: true, timestamp: new Date().toISOString() }) };
       }
       case "tools/list": {
-        recordMcpCall(method);
+        await recordMcpCall(method, null, env);
         return { status: 200, body: jsonRpcResult(id, { tools: MCP_TOOLS }) };
       }
       case "tools/call": {
@@ -288,8 +300,8 @@ export async function handleMcpJsonRpc(payload) {
             body: jsonRpcError(id, -32602, "params.name must be a tool name string"),
           };
         }
-        recordMcpCall(method, toolName);
-        const toolOutput = await executeMcpTool(toolName, toolArgs);
+        await recordMcpCall(method, toolName, env);
+        const toolOutput = await executeMcpTool(toolName, toolArgs, env);
         return {
           status: 200,
           body: jsonRpcResult(id, {
@@ -300,11 +312,11 @@ export async function handleMcpJsonRpc(payload) {
         };
       }
       case "resources/list": {
-        recordMcpCall(method);
+        await recordMcpCall(method, null, env);
         return { status: 200, body: jsonRpcResult(id, { resources: MCP_RESOURCES }) };
       }
       case "resources/read": {
-        recordMcpCall(method);
+        await recordMcpCall(method, null, env);
         const uri = params?.uri;
         if (uri === "t3://guard/policy-schema") {
           const schemaDoc = {
@@ -328,6 +340,7 @@ export async function handleMcpJsonRpc(payload) {
           };
         }
         if (uri === "t3://guard/telemetry") {
+          const snap = await getTelemetrySnapshot(env);
           return {
             status: 200,
             body: jsonRpcResult(id, {
@@ -335,7 +348,26 @@ export async function handleMcpJsonRpc(payload) {
                 {
                   uri,
                   mimeType: "application/json",
-                  text: JSON.stringify(getTelemetrySnapshot(), null, 2),
+                  text: JSON.stringify(snap, null, 2),
+                },
+              ],
+            }),
+          };
+        }
+        if (uri === "t3://guard/t3n-interop") {
+          const [authority, snap] = await Promise.all([
+            getAuthorityIdentity(env),
+            getTelemetrySnapshot(env),
+          ]);
+          const status = getT3nIntegrationStatus(env || {}, authority, snap);
+          return {
+            status: 200,
+            body: jsonRpcResult(id, {
+              contents: [
+                {
+                  uri,
+                  mimeType: "application/json",
+                  text: JSON.stringify(status, null, 2),
                 },
               ],
             }),

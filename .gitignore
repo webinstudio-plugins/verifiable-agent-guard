@@ -9,3 +9,4 @@ Thumbs.db
 __pycache__/
 _tmp_*
 coverage/
+docs/demo/*.mp4

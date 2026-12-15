@@ -35,8 +35,29 @@ import {
   verifyAuditReceipt,
 } from "../src/firewall.js";
 import { handleMcpJsonRpc } from "../src/mcp.js";
+import {
+  buildT3nMapPrefix,
+  formatT3nLedgerEntryKey,
+  resolveT3nRuntimeConfig,
+  syncAuditReceiptToT3nEnclave,
+} from "../src/t3n-adapter.js";
 import { resetTelemetryForTests } from "../src/telemetry.js";
 import { handleRequest } from "../src/worker.js";
+
+function createMockKv() {
+  const store = new Map();
+  return {
+    async get(key, type) {
+      const val = store.get(key);
+      if (val === undefined) return null;
+      return type === "json" ? JSON.parse(val) : val;
+    },
+    async put(key, value) {
+      store.set(key, String(value));
+    },
+    _store: store,
+  };
+}
 
 describe("1. Cryptographic Core (Ed25519, W3C did:key, HKDF, Salted Merkle Tree)", () => {
   it("round-trips Base58btc encoding including leading zero bytes", () => {
@@ -621,7 +642,7 @@ describe("4. Live Streamable HTTP MCP Server (JSON-RPC 2.0)", () => {
 
   it("serves MCP resources and returns -32601 for unknown methods", async () => {
     const listRes = await handleMcpJsonRpc({ jsonrpc: "2.0", id: 8, method: "resources/list" });
-    assert.equal(listRes.body.result.resources.length, 2);
+    assert.equal(listRes.body.result.resources.length, 3);
 
     const readRes = await handleMcpJsonRpc({
       jsonrpc: "2.0",
@@ -630,6 +651,14 @@ describe("4. Live Streamable HTTP MCP Server (JSON-RPC 2.0)", () => {
       params: { uri: "t3://guard/policy-schema" },
     });
     assert.ok(readRes.body.result.contents[0].text.includes("t3n-agent-policy-schema/v1"));
+
+    const t3nRes = await handleMcpJsonRpc({
+      jsonrpc: "2.0",
+      id: 91,
+      method: "resources/read",
+      params: { uri: "t3://guard/t3n-interop" },
+    });
+    assert.ok(t3nRes.body.result.contents[0].text.includes("@terminal3/t3n-sdk"));
 
     const unknown = await handleMcpJsonRpc({ jsonrpc: "2.0", id: 10, method: "unknown/method" });
     assert.equal(unknown.body.error.code, -32601);
@@ -818,5 +847,226 @@ describe("5. Cloudflare Worker HTTP Contract & End-to-End Flow", () => {
     assert.ok(!html.includes("<script>alert(1)</script>"));
     assert.ok(!html.includes("<img src=x onerror=alert(1)>"));
     assert.ok(!html.includes("<svg/onload=alert(1)>"));
+  });
+});
+
+describe("6. Terminal 3 (T3N) Enclave Adapter, Persistent KV Telemetry & DID Directory (v1.1.0)", () => {
+  beforeEach(() => {
+    clearRevocationRegistryForTests();
+    resetTelemetryForTests();
+  });
+
+  it("defaults honestly to portable-edge-ed25519-t3n-interop when no T3N enclave credentials are set", () => {
+    const cfg = resolveT3nRuntimeConfig({ T3_ENVIRONMENT: "testnet" });
+    assert.equal(cfg.mode, "portable-edge-ed25519-t3n-interop");
+    assert.equal(cfg.enclaveBacked, false);
+    assert.equal(cfg.honestFallback, true);
+    assert.equal(cfg.sdkTarget, "@terminal3/t3n-sdk@^5.47.1");
+  });
+
+  it("activates t3n-enclave-bridge when T3N_NODE_URL and T3N_API_KEY are configured", () => {
+    const cfg = resolveT3nRuntimeConfig({
+      T3N_NODE_URL: "https://enclave.testnet.terminal3.example/",
+      T3N_API_KEY: "t3n-live-demo-token",
+      T3N_TENANT_DID: "did:t3n:tenant:abcdef0123456789",
+      T3_ENVIRONMENT: "testnet",
+    });
+    assert.equal(cfg.mode, "t3n-enclave-bridge");
+    assert.equal(cfg.enclaveBacked, true);
+    assert.equal(cfg.nodeUrl, "https://enclave.testnet.terminal3.example");
+  });
+
+  it("formats Terminal 3 tenant KV map prefixes (z:<tid>:*) and 10-digit append-log ledger keys", () => {
+    assert.equal(buildT3nMapPrefix("did:t3n:agent:abcdef0123456789ffff", "policy"), "z:abcdef0123456789:policy");
+    assert.equal(buildT3nMapPrefix("did:t3n:agent:abcdef0123456789ffff", "ledger"), "z:abcdef0123456789:ledger");
+    assert.equal(formatT3nLedgerEntryKey(1), "entry:0000000001");
+    assert.equal(formatT3nLedgerEntryKey(42), "entry:0000000042");
+  });
+
+  it("syncAuditReceiptToT3nEnclave stays honest in portable mode and sends authenticated POST in bridge mode", async () => {
+    const sampleReceipt = { receiptId: "rcpt_test123", decision: "ALLOW" };
+    const portable = await syncAuditReceiptToT3nEnclave(sampleReceipt, {}, 3);
+    assert.equal(portable.synced, false);
+    assert.equal(portable.enclaveBacked, false);
+    assert.equal(portable.t3nLedgerKey, "entry:0000000003");
+
+    let captured = null;
+    const mockFetch = async (url, init) => {
+      captured = { url, init };
+      return new Response(JSON.stringify({ ok: true }), { status: 201 });
+    };
+    const bridged = await syncAuditReceiptToT3nEnclave(
+      sampleReceipt,
+      {
+        T3N_NODE_URL: "https://t3n.example",
+        T3N_API_KEY: "test-key",
+        T3N_TENANT_DID: "did:t3n:tenant:0011223344556677",
+      },
+      7,
+      mockFetch
+    );
+    assert.equal(bridged.synced, true);
+    assert.equal(bridged.httpStatus, 201);
+    assert.equal(captured.url, "https://t3n.example/v1/tenant/ledger");
+    assert.equal(captured.init.headers.Authorization, "Bearer test-key");
+    assert.equal(captured.init.headers["X-T3N-Tenant-DID"], "did:t3n:tenant:0011223344556677");
+  });
+
+  it("persists canonical Authority DID across simulated isolate cold starts via TELEMETRY_KV", async () => {
+    const kv = createMockKv();
+    const env = { TELEMETRY_KV: kv };
+    const r1 = await handleRequest(new Request("https://example.workers.dev/api/health"), env);
+    const h1 = await r1.json();
+    assert.equal(h1.kvPersistence, true);
+
+    // Simulate cold isolate restart
+    clearRevocationRegistryForTests();
+    const r2 = await handleRequest(new Request("https://example.workers.dev/api/health"), env);
+    const h2 = await r2.json();
+    assert.equal(h2.authorityDid, h1.authorityDid);
+    assert.equal(h2.authorityT3nAlias, h1.authorityT3nAlias);
+  });
+
+  it("persists telemetry counts and DID directory across simulated cold starts via TELEMETRY_KV", async () => {
+    const kv = createMockKv();
+    const env = { TELEMETRY_KV: kv };
+    const base = "https://example.workers.dev";
+
+    const issueRes = await handleRequest(
+      new Request(`${base}/api/vc/issue`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agentName: "KV-Persist-Agent" }),
+      }),
+      env
+    );
+    const issued = await issueRes.json();
+
+    // Simulate isolate wipe
+    resetTelemetryForTests();
+    const telRes = await handleRequest(new Request(`${base}/api/telemetry`), env);
+    const tel = await telRes.json();
+    assert.equal(tel.persistence, "cloudflare-kv");
+    assert.equal(tel.metrics.uniqueAgentDids, 1);
+    assert.equal(tel.metrics.vcsIssued, 1);
+
+    const didsRes = await handleRequest(new Request(`${base}/api/dids`), env);
+    const dids = await didsRes.json();
+    assert.equal(dids.totalUniqueAgentDids, 1);
+    assert.equal(dids.agentDids[0].did, issued.holderDid);
+    assert.equal(dids.agentDids[0].t3nAlias, issued.holderT3nAlias);
+    assert.equal(dids.authority.didKey, issued.issuerDid);
+  });
+
+  it("enforces KV-persisted revocations across cold isolates even without passing revocationProof", async () => {
+    const kv = createMockKv();
+    const env = { TELEMETRY_KV: kv };
+    const base = "https://example.workers.dev";
+
+    const issued = await (
+      await handleRequest(
+        new Request(`${base}/api/vc/issue`, { method: "POST", body: JSON.stringify({}) }),
+        env
+      )
+    ).json();
+    const { presentation } = await (
+      await handleRequest(
+        new Request(`${base}/api/vc/present`, {
+          method: "POST",
+          body: JSON.stringify({ credential: issued.credential, claimVault: issued.claimVault }),
+        }),
+        env
+      )
+    ).json();
+
+    const revRes = await (
+      await handleRequest(
+        new Request(`${base}/api/vc/revoke`, {
+          method: "POST",
+          body: JSON.stringify({ credentialId: issued.credential.id }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(revRes.persistedToKv, true);
+
+    // Wipe in-memory revocation map to simulate a completely separate edge isolate
+    clearRevocationRegistryForTests();
+    const authRes = await (
+      await handleRequest(
+        new Request(`${base}/api/guard/authorize`, {
+          method: "POST",
+          body: JSON.stringify({
+            presentation,
+            action: { toolName: "sec_edgar_lookup", scope: "read:sec_filings", estimatedUsd: 5 },
+          }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(authRes.decision, "DENY");
+    assert.ok(authRes.reasonCodes.includes("CREDENTIAL_REVOKED"));
+  });
+
+  it("GET /api/t3n/status exposes live T3N SDK mapping and z:<tid>:policy / ledger projections", async () => {
+    const kv = createMockKv();
+    const env = { TELEMETRY_KV: kv, T3_ENVIRONMENT: "testnet" };
+    const res = await handleRequest(new Request("https://example.workers.dev/api/t3n/status"), env);
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.sdkTarget, "@terminal3/t3n-sdk@^5.47.1");
+    assert.equal(data.mode, "portable-edge-ed25519-t3n-interop");
+    assert.equal(data.enclaveBacked, false);
+    assert.equal(data.kvPersistenceEnabled, true);
+    const mapKeys = Object.keys(data.tenantMapsProjection.maps);
+    assert.ok(mapKeys.some((k) => k.endsWith(":policy")));
+    assert.ok(mapKeys.some((k) => k.endsWith(":ledger")));
+    assert.ok(mapKeys.some((k) => k.endsWith(":revocations")));
+  });
+
+  it("POST /api/guard/authorize includes honest t3nLedgerSync metadata alongside signed Audit Receipt", async () => {
+    const kv = createMockKv();
+    const env = { TELEMETRY_KV: kv };
+    const base = "https://example.workers.dev";
+    const issued = await (
+      await handleRequest(
+        new Request(`${base}/api/vc/issue`, { method: "POST", body: JSON.stringify({}) }),
+        env
+      )
+    ).json();
+    const { presentation } = await (
+      await handleRequest(
+        new Request(`${base}/api/vc/present`, {
+          method: "POST",
+          body: JSON.stringify({ credential: issued.credential, claimVault: issued.claimVault }),
+        }),
+        env
+      )
+    ).json();
+    const auth = await (
+      await handleRequest(
+        new Request(`${base}/api/guard/authorize`, {
+          method: "POST",
+          body: JSON.stringify({
+            presentation,
+            action: { toolName: "sec_edgar_lookup", scope: "read:sec_filings", estimatedUsd: 10 },
+          }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(auth.decision, "ALLOW");
+    assert.equal(auth.t3nLedgerSync.mode, "portable-edge-ed25519-t3n-interop");
+    assert.equal(auth.t3nLedgerSync.localKvPersisted, true);
+    assert.equal(auth.t3nLedgerSync.t3nLedgerKey, "entry:0000000001");
+  });
+
+  it("server.json conforms cleanly to Official MCP Registry 2025-12-11 schema", async () => {
+    const { readFileSync } = await import("node:fs");
+    const manifest = JSON.parse(readFileSync(new URL("../server.json", import.meta.url), "utf8"));
+    assert.equal(manifest.name, "io.github.webinstudio-plugins/verifiable-agent-guard");
+    assert.equal(manifest.version, "1.1.0");
+    assert.equal(manifest.remotes[0].type, "streamable-http");
+    assert.equal(manifest.remotes[0].url, "https://verifiable-agent-guard.thenthenthen.workers.dev/mcp");
   });
 });

@@ -6,8 +6,13 @@ workers_dev = true
 [observability]
 enabled = true
 
+[[kv_namespaces]]
+binding = "TELEMETRY_KV"
+id = "b8f6c45ef3c64833af41cc3d5883d2ec"
+
 [vars]
 APP_NAME = "VerifiableAgentGuard"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 ISSUER_ORG = "Webin Studio"
 T3_NETWORK_MODE = "t3n-interop-v1"
+T3_ENVIRONMENT = "testnet"

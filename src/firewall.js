@@ -202,10 +202,11 @@ export async function authorizeAgentAction(
     revocationProof = null,
     expectedChallenge = null,
     nowIso = null,
+    env = null,
   },
   customAuthority = null
 ) {
-  const authority = customAuthority || (await getAuthorityIdentity());
+  const authority = customAuthority || (await getAuthorityIdentity(env));
   const checks = [];
   const reasonCodes = [];
 
@@ -221,6 +222,7 @@ export async function authorizeAgentAction(
       revokedIds,
       revocationProof,
       nowIso,
+      env,
     });
     agentDid = vpResult.holderDid || presentation.holder || null;
     credentialId = vpResult.credentialId || presentation.verifiableCredential?.id || null;
@@ -243,6 +245,7 @@ export async function authorizeAgentAction(
       revokedIds,
       revocationProof,
       nowIso,
+      env,
     });
     agentDid = vcResult.subjectDid || credential.credentialSubject?.id || null;
     credentialId = vcResult.credentialId || credential.id || null;

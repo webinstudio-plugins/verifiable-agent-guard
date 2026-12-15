@@ -1,117 +1,126 @@
-# DoraHacks Submission Dossier — Terminal 3 Build+Scale Agent Micro Grant
+# DoraHacks Submission Dossier — Terminal 3 Build+Scale Agent Micro Grant (`v1.1.0`)
 
-- **Hackathon / Grant:** [Terminal 3 Build+Scale Agent Micro Grant](https://dorahacks.io/hackathon/t3-build-scale-grant) (`$1,800 USD` Cash Pool + T3 Scaling Credits + GCP Startup Referral + Curated Agent Directory)
+- **Hackathon / Grant:** [Terminal 3 Build+Scale Agent Micro Grant](https://dorahacks.io/hackathon/t3-build-scale-grant) (Hackathon ID `2459` · `$1,800 USD` Cash Pool + T3 Scaling Credits + GCP Startup Referral + Curated Agent Directory)
 - **Submission Deadline:** `2026-12-24 15:59 UTC` (`2026-12-25 00:59 KST`)
 - **Builder Entity:** **Webin Studio (`145-65-00656`)**
-- **Live Interactive Web Workbench:** https://verifiable-agent-guard.thenthenthen.workers.dev
+- **Live Interactive Web Workbench (Cloudflare Workers + Persistent KV):** https://verifiable-agent-guard.thenthenthen.workers.dev
 - **Live Streamable HTTP MCP Endpoint:** https://verifiable-agent-guard.thenthenthen.workers.dev/mcp
+- **Official MCP Registry ID:** `io.github.webinstudio-plugins/verifiable-agent-guard`
 - **Public GitHub Repository:** https://github.com/webinstudio-plugins/verifiable-agent-guard
+- **Mandatory Demo Video URL (1080p H.264 MP4, 66.5s, Verified `HTTP 200`):** https://github.com/webinstudio-plugins/verifiable-agent-guard/releases/download/v1.1.0/verifiable-agent-guard-v1.1.0-demo.mp4
+- **Local Archival Copy of Demo Video:** `docs/demo/verifiable-agent-guard-v1.1.0-demo.mp4`
 
 ---
 
-## 1. Copy-Paste DoraHacks Form Fields
+## 1. Copy-Paste DoraHacks Basic Form Fields
 
-### Project Name
-`VerifiableAgentGuard`
-
-### Short Tagline (≤ 120 chars)
-`Zero-PII W3C DID/VC selective-disclosure identity, 6-gate policy & spend-cap firewall, and Streamable HTTP MCP server.`
-
-### Track / Category Tags
-`AI Agents` · `Privacy` · `Decentralized Identity (DID/VC)` · `Zero-PII` · `MCP` · `Agent Security` · `Enterprise Governance`
-
-### Live Demo URL
-`https://verifiable-agent-guard.thenthenthen.workers.dev`
-
-### Source Code URL
-`https://github.com/webinstudio-plugins/verifiable-agent-guard`
+- **Project Name:** `VerifiableAgentGuard`
+- **Short Tagline (≤ 120 chars):** `Zero-PII W3C DID/VC selective-disclosure identity, 6-gate policy firewall, T3N interop adapter & live MCP server.`
+- **Demo Video Link (`mandatory_video_link: true`):** `https://github.com/webinstudio-plugins/verifiable-agent-guard/releases/download/v1.1.0/verifiable-agent-guard-v1.1.0-demo.mp4`
+- **GitHub Repo Link (`mandatory_git_repo_link: true`):** `https://github.com/webinstudio-plugins/verifiable-agent-guard`
+- **Live Website / Demo Link:** `https://verifiable-agent-guard.thenthenthen.workers.dev`
+- **Tags:** `AI Agents`, `Privacy`, `DID`, `Verifiable Credentials`, `Zero-PII`, `MCP`, `Agent Security`, `Terminal 3`
 
 ---
 
-## 2. Full DoraHacks Project Description (Ready to Paste)
+## 2. Exact Copy-Paste Answers to DoraHacks `submission_form` Questions (`Q1–Q4`)
 
-### Problem
-Enterprise and Web3 AI agents increasingly act on behalf of verified human or corporate principals — querying financial filings, executing bounded API payments, and invoking external MCP tools. Yet today's agent authorization relies on **long-lived static API keys** that:
-1. Expose raw principal PII (`email`, `tax ID`, `legal entity records`) across downstream tool providers and logs,
-2. Cannot cryptographically prove delegated capabilities or hard spend caps (`spend_limit_usd <= $25`) to peer agents or tool servers, and
-3. Offer zero deterministic protection against **prompt injection overrides**, **outbound secret/PII exfiltration**, or **revoked agent sessions**.
+### Q1 — *"List all the DIDs involved in your build so we can accurately collate the credits and action logs for the Traction milestone."*
 
-### Solution — VerifiableAgentGuard
-**VerifiableAgentGuard** is a production-ready, zero-dependency, globally deployed (`$0/mo` Cloudflare Workers) **Zero-PII Agent Trust & Policy Enforcement Layer** built for the Terminal 3 agentic privacy ecosystem (`did:key` Ed25519 + deterministic `did:t3n:agent:...` interoperability):
-
-1. **Zero-PII W3C DID & Verifiable Credential Issuance (`POST /api/vc/issue`):**
-   - Mints real self-certifying W3C `did:key:z6Mk...` (multicodec `0xed01`) Ed25519 agent identities and deterministic Terminal 3 T3N interop aliases (`did:t3n:agent:<sha256>`).
-   - Commits private principal metadata (`principal_email`, `principal_tax_id`, `principal_legal_name`, `kyb_registry_ref`) and enforceable policy attributes (`is_kyb_verified`, `spend_limit_usd`, `pii_allowed`, `allowed_scopes`) into an **HKDF-SHA256 salted, domain-separated binary Merkle tree**.
-   - Signs W3C VC v2.0 `AutonomousAgentDelegationCredential` (`eddsa-jcs-2022`) containing **0 raw PII bytes on-wire** (only `claimsMerkleRoot`), with double client-side blinding in the web cockpit so raw principal PII never even leaves the browser.
-
-2. **Zero-PII Selective Disclosure Presentations (`POST /api/vc/present` & `/api/vc/verify-presentation`):**
-   - Agents prove **only** minimal policy predicates (`is_kyb_verified = true`, `spend_limit_usd = $25`, `pii_allowed = false`, `allowed_scopes`) using per-claim HKDF-salted Merkle inclusion proofs + a challenge-bound Holder Ed25519 signature — keeping all 4 principal PII claims cryptographically shielded.
-
-3. **6-Gate Deterministic Policy, Spend-Cap, PII-Leak & Prompt-Injection Firewall (`POST /api/guard/authorize`):**
-   - Evaluates every autonomous tool call across 6 hard cryptographic & security gates:
-     1. Issuer Ed25519 VC + Holder Ed25519 VP + Merkle inclusion proofs + Instant/Portable Revocation (`POST /api/vc/revoke` emits a signed `CredentialRevocationReceipt` verifiable across stateless edge isolates).
-     2. Zero-PII KYB principal trust assertion (`is_kyb_verified === true`).
-     3. Capability scope allowlist match (`read:sec_filings`, `execute:max_usd_25`, `verify:peer_vc`).
-     4. Hard spend-cap enforcement (`estimatedUsd <= spend_limit_usd`).
-     5. Outbound PII & secret leak scanner (Emails, US SSNs, Korean RRNs, Luhn-valid payment cards, Tax IDs, PEM keys, API tokens `sk-`/`ghp_`/`AKIA`, Bearer JWTs) with redacted-only telemetry.
-     6. Deterministic prompt-injection & policy-override firewall.
-   - Emits an atomic **Ed25519-Signed Cryptographic Audit Receipt** (`t3n-agent-audit-receipt/v1`) verifiable statelessly via `POST /api/receipt/verify`.
-
-4. **Live Streamable HTTP MCP Server (`POST /mcp`, JSON-RPC 2.0):**
-   - Plugs directly into **Claude Desktop**, **Cursor**, or any autonomous MCP client with 4 real cryptographic read/verify tools:
-     - `t3_verify_agent_vc`
-     - `t3_verify_selective_presentation`
-     - `t3_check_agent_policy`
-     - `t3_inspect_did_document`
+> **Canonical Credential Issuer & Policy Authority DID (Persisted in Cloudflare KV `TELEMETRY_KV` across global edge isolates):**
+> - **W3C `did:key` (Ed25519 Multicodec `0xed01`):** `did:key:z6MkwLDGgMfBY7kLvUVgpt3U8VBrFLYcxJGZQXeLAEAyMD7k`
+> - **Terminal 3 `did:t3n` Interop Alias:** `did:t3n:agent:0736f1509615261303d8abf86caa08b2`
+> - **Projected T3N Tenant KV Maps:** `z:0736f15096152613:policy`, `z:0736f15096152613:ledger`, `z:0736f15096152613:revocations`
+>
+> **Verified Production Autonomous Agent DIDs (Issued & Audited Live on `v1.1.0`):**
+> 1. `FinOps-SecFilings-Agent-01` (Demo Walkthrough & Revocation Verification):
+>    - `did:key:z6MktMmgnGAnDfgMzZNRhY6Y8Pbd3QhxCAgrdcXhyuxDEaWj`
+>    - `did:t3n:agent:8984f1a715d17599c06afa4f9295a6f4`
+> 2. `T3N-Production-Verify-Agent` (Active Production Verification):
+>    - `did:key:z6MkjLeAs2AhjUXbCa4UoYWBV6Wfk3JHMWNCUHhguLpN8gJX`
+>    - `did:t3n:agent:bf3a8b8438442347a7b10abd465183e0`
+>
+> **Real-Time Self-Updating DID Collation Endpoint (Cloudflare KV-backed):**
+> Every new user or autonomous agent that mints a credential via our live cockpit or API is automatically appended to our persistent public DID directory so Terminal 3 judges can collate all unique DIDs & action counts live throughout the grant window:
+> - **Live DID Directory:** `https://verifiable-agent-guard.thenthenthen.workers.dev/api/dids`
+> - **Live Persistent Telemetry & Audit Feed:** `https://verifiable-agent-guard.thenthenthen.workers.dev/api/telemetry`
+> - **Live T3N Interop Status & Tenant Map Projections:** `https://verifiable-agent-guard.thenthenthen.workers.dev/api/t3n/status`
 
 ---
 
-## 3. Alignment with Terminal 3 Evaluation Criteria
+### Q2 — *"Describe your project, who uses it, and how you measure real user adoption / traction (80% rubric)."*
 
-| Criterion | Weight | How VerifiableAgentGuard Delivers |
-| :--- | :---: | :--- |
-| **Traction & Real User Adoption** | **80%** | **Zero-friction live adoption:** Anyone can mint real `did:key`/`did:t3n` agent VCs, test 5 live attack vectors, or plug `https://verifiable-agent-guard.thenthenthen.workers.dev/mcp` directly into Claude Desktop / Cursor in 10 seconds with **$0 signup & $0 API key**. Live `/api/telemetry` tracks Unique Agent DIDs, VCs/VPs Verified, PII Fields Shielded (0 Leaked), Firewall Blocks, and MCP calls in real time. |
-| **Public Visibility & Response** | **20%** | Open-source MIT GitHub repo (`webinstudio-plugins/verifiable-agent-guard`) with green GitHub Actions CI (`46/46` tests), 3 crisp `1440×900` live production screenshots, institutional dark zero-knowledge trust cockpit UI, and ready launch kit tagging `@terminal3io`. |
-
----
-
-## 4. Verified Live Screenshots (Raw GitHub URLs)
-
-1. **Zero-PII Agent Trust Cockpit, Live Telemetry & Cryptographic Privacy Diff:**
-   `https://raw.githubusercontent.com/webinstudio-plugins/verifiable-agent-guard/main/docs/screenshots/01-hero-identity-merkle.png`
-2. **6-Gate Policy Firewall (`DENY` on Outbound PII/Secret Leak) & Verified Ed25519 Audit Receipt:**
-   `https://raw.githubusercontent.com/webinstudio-plugins/verifiable-agent-guard/main/docs/screenshots/02-firewall-deny-receipt.png`
-3. **Live Streamable HTTP MCP Inspector (`POST /mcp`) & Zero-PII Cryptographic Audit Feed:**
-   `https://raw.githubusercontent.com/webinstudio-plugins/verifiable-agent-guard/main/docs/screenshots/03-mcp-inspector-audit.png`
+> **VerifiableAgentGuard** is an open-source, edge-deployed **Zero-PII Identity, Selective-Disclosure & Policy Firewall** for autonomous AI agents interacting with sensitive financial APIs and Model Context Protocol (MCP) tools.
+>
+> **Target Users:**
+> 1. **AI Agent & MCP Developers (Claude Desktop, Cursor, custom tool-use loops):** Plug `https://verifiable-agent-guard.thenthenthen.workers.dev/mcp` directly into their MCP client (published on the Official MCP Registry as `io.github.webinstudio-plugins/verifiable-agent-guard`) to verify peer agent credentials, inspect W3C DID Documents (`did:key` + `did:t3n`), and enforce 6-gate spend-cap / PII / prompt-injection rules with zero signup and `$0` cost.
+> 2. **Enterprise FinOps & Compliance Teams:** Delegate bounded autonomy (e.g., `read:sec_filings`, `execute:max_usd_25`, `pii_allowed: false`, `is_kyb_verified: true`) to AI agents without handing over static API keys or leaking corporate Tax IDs, legal entity names, or principal emails into external vendor logs.
+>
+> **Measurable Traction & Persistent Analytics:**
+> - Backed by persistent **Cloudflare KV (`TELEMETRY_KV`)** so metrics never reset on Worker cold starts.
+> - Live dashboard (`https://verifiable-agent-guard.thenthenthen.workers.dev`) and JSON endpoints (`/api/telemetry`, `/api/dids`) expose real-time counts of **Unique Agent DIDs**, **Ed25519 VCs & Selective VPs Verified**, **PII Fields Shielded (`0 Leaked`)**, **Firewall Decisions (`Allow` vs categorized `Block` counts)**, and **Live Streamable HTTP MCP JSON-RPC Calls**.
+> - Verified via **56/56 automated tests** (`node --test`) with green GitHub Actions CI across Node 20 & 22 and zero external runtime dependencies.
 
 ---
 
-## 5. 90-Second Demo Video Shot-by-Shot Script (For DoraHacks Upload)
+### Q3 — *"Why does your solution need agentic governance and security? How are you using Terminal 3 (T3) for this?"*
 
-| Time | Screen Action | Voiceover / Caption Script |
-| :---: | :--- | :--- |
-| `0:00–0:15` | Open `https://verifiable-agent-guard.thenthenthen.workers.dev`. Show Hero, live Telemetry KPI strip, and `did:key:z6Mk...` + `did:t3n:agent:...` auto-bootstrapped. | "Meet VerifiableAgentGuard — a zero-PII identity, selective-disclosure, and policy firewall layer for autonomous AI agents, deployed live on Cloudflare Workers with pure Web Crypto Ed25519, SHA-256, and HKDF." |
-| `0:15–0:35` | Highlight **Local Vault (4 Shielded PII Claims — Never Sent)** vs **On-Wire W3C VC & VP (0 Raw PII Bytes)** and the **4/4 Verified Merkle Inclusion Proof Table**. | "Principal email, tax ID, and legal entity stay blinded inside the local vault. The on-wire W3C VC carries only a salted Merkle root — proving KYB verification and a $25 spend cap with zero PII exposure." |
-| `0:35–0:60` | Scroll to **03 Policy Firewall**. Click **Authorized SEC Filing Query ($12.50)** (`ALLOW`), then **Over Spend-Cap ($420 > $25)** (`DENY`), **Outbound PII & Secret Exfiltration** (`DENY`), **Prompt Injection Override** (`DENY`), and **Revoked Credential Attack** (`DENY`). Click **Verify Receipt Ed25519 Signature**. | "Before any tool executes, 6 deterministic gates enforce Ed25519 signatures, instant revocation, scopes, spend caps, outbound PII/secret scanning, and prompt-injection defense — emitting a statelessly verifiable Ed25519 Audit Receipt." |
-| `0:60–0:85` | Scroll to **04 MCP Inspector**. Click `t3_verify_selective_presentation` and `t3_inspect_did_document` showing live `HTTP 200` JSON-RPC 2.0 responses + copyable Claude Desktop / Cursor MCP config. | "Peer agents, Claude Desktop, and Cursor connect directly via our live Streamable HTTP MCP endpoint at `/mcp` to verify agent credentials and enforce policies natively." |
-| `0:85–0:90` | Show GitHub repo (`46/46` tests passing, green CI) & live URL card. | "Zero external dependencies, 46/46 passing cryptographic tests, open-source MIT — built by Webin Studio for the Terminal 3 Build+Scale Agent Micro Grant." |
+> **Why Agentic Governance & Security Is Mandatory:**
+> Giving an LLM tool-calling agent a static bearer token or funded wallet creates four catastrophic failure modes that prompt instructions alone cannot prevent:
+> 1. **Silent PII & Secret Exfiltration:** A compromised or hallucinating agent can pass principal emails, SSNs, Korean RRNs, payment card PANs, or `sk-` / PEM keys directly into outbound tool arguments.
+> 2. **Unbounded Financial Spend:** Without deterministic cryptographic spend caps (`estimatedUsd <= spend_limit_usd`), a single prompt injection or loop bug can drain an entire corporate budget.
+> 3. **Over-Disclosure of Principal Identity:** Standard JWT/OAuth tokens expose corporate and human principal metadata to every downstream API rather than proving only minimal eligibility predicates (`is_kyb_verified=true`, `spend_limit_usd<=25`).
+> 4. **Irrevocable Compromised Sessions:** Static keys require manual rotation and service redeploys when an agent session goes rogue.
+>
+> **How We Integrate & Align with Terminal 3 (`T3N`):**
+> VerifiableAgentGuard mirrors Terminal 3's **ADK (`@terminal3/t3n-sdk@^5.47.1`), `did:t3n`, `TenantClient`, and `Terminal-3/agent-gateway`** architecture end-to-end:
+> 1. **Zero-PII Selective Disclosure Credentials (`src/crypto.js` & `src/vc.js`):** Every agent receives a W3C `did:key` Ed25519 identity paired with a deterministic `did:t3n:agent:<sha256>` alias. Sensitive principal fields are client-side salted before leaving the browser and committed into an HKDF-SHA256 salted binary Merkle tree inside the W3C VC v2.0 envelope (**0 raw PII bytes on-wire**). Agents disclose only minimal policy predicates via holder-signed Merkle inclusion proofs.
+> 2. **Policy-Authority Pattern & `z:<tid>:*` Tenant Maps (`src/t3n-adapter.js` & `src/firewall.js`):** Matching Terminal 3's `z:guarded-commerce` policy-authority architecture, every outbound tool call fails closed across 6 deterministic gates (Ed25519 VC/VP + Merkle proofs + KV/portable revocation, KYB proof, capability scope match, numeric spend cap, outbound PII/secret scanner, prompt-injection firewall) before emitting an append-only tamper-evident **Ed25519 Audit Receipt** indexed under `z:<tid>:ledger` (`entry:0000000001...`).
+> 3. **Honest Dual-Mode Enclave Bridge (`src/t3n-adapter.js`):** When `T3N_NODE_URL` and `T3N_API_KEY` / `T3N_TENANT_DID` Worker secrets are configured, VerifiableAgentGuard automatically activates `t3n-enclave-bridge` mode to dispatch zero-PII signed audit receipts directly to a live Terminal 3 Trinity TEE node. On our public `$0/mo` Cloudflare Workers demo without private enclave keys, it transparently reports `mode: "portable-edge-ed25519-t3n-interop"` (`enclaveBacked: false`) — guaranteeing 100% cryptographic honesty with zero fabricated TEE attestations.
+> 4. **Agent Gateway MCP Interoperability (`src/mcp.js`):** Exposes 4 live Streamable HTTP JSON-RPC 2.0 verification tools (`t3_verify_agent_vc`, `t3_verify_selective_presentation`, `t3_check_agent_policy`, `t3_inspect_did_document`) directly consumable by `Terminal-3/agent-gateway`, Claude Desktop, and Cursor.
 
 ---
 
-## 6. Visibility & Community Launch Copy (20% Criteria — Tag `@terminal3io`)
+### Q4 — *"What is your scaling roadmap, visibility plan (20% rubric), and how will you use the grant & T3 credits?"*
 
-### X / Twitter Launch Post
-> Just shipped **VerifiableAgentGuard** for the @terminal3io Build+Scale Agent Micro Grant on @DoraHacks!
+> **Post-Grant Scaling Roadmap:**
+> 1. **Trinity TEE Contract Deployment (`z:verifiable-agent-guard`):** Compile our 6-gate deterministic policy & spend-cap authority into a Rust-to-WASM tenant contract deployed directly inside Terminal 3's hardware-attested Trinity TEE (`Intel TDX` / `AMD SEV-SNP`) using `@terminal3/t3n-sdk` `TenantClient.contracts` and sealed `z:<tid>:secrets` maps so downstream API credentials never touch the agent host.
+> 2. **BBS+ Unlinkable Predicates & Metered x402 Settlement:** Pair Terminal 3's BBS+ zero-knowledge selective disclosure (`Terminal-3/bbs-signatures`) with Circle x402 bounded micro-payments so agents settle per-call USDC expenses strictly inside verified session budgets.
+> 3. **Organic Distribution & Visibility (20% Rubric):**
+>    - Published on the **Official MCP Registry (`io.github.webinstudio-plugins/verifiable-agent-guard`)** for instant discovery by Claude Desktop & Cursor builders.
+>    - Open-source MIT repository (`56/56` tests, green CI) with a 66-second 1080p walkthrough video and public launch announcement tagging `@terminal3io` across X/Twitter and developer communities.
+>    - Grant funds + T3 scaling credits will sponsor free public DID/VC verification capacity and developer onboarding templates in Terminal 3's curated Agent Directory.
+
+---
+
+## 3. Verified Live Media & Screenshot Links (All `HTTP 200`)
+
+- **1080p H.264 Demo Video MP4 (66.5s, 4.83 MB):**
+  `https://github.com/webinstudio-plugins/verifiable-agent-guard/releases/download/v1.1.0/verifiable-agent-guard-v1.1.0-demo.mp4`
+- **Screenshot 1 — Zero-PII Cockpit, Live Telemetry & Privacy Diff:**
+  `https://raw.githubusercontent.com/webinstudio-plugins/verifiable-agent-guard/main/docs/screenshots/01-hero-identity-merkle.png`
+- **Screenshot 2 — 6-Gate Policy Firewall (`DENY` on Outbound PII/Secret Leak) & Verified Ed25519 Receipt:**
+  `https://raw.githubusercontent.com/webinstudio-plugins/verifiable-agent-guard/main/docs/screenshots/02-firewall-deny-receipt.png`
+- **Screenshot 3 — Live Streamable HTTP MCP Inspector (`POST /mcp`) & Zero-PII Audit Feed:**
+  `https://raw.githubusercontent.com/webinstudio-plugins/verifiable-agent-guard/main/docs/screenshots/03-mcp-inspector-audit.png`
+
+---
+
+## 4. Ready-to-Post X / Twitter Launch Copy (Tag `@terminal3io`)
+
+> Just shipped **VerifiableAgentGuard v1.1** for the @terminal3io Build+Scale Agent Micro Grant on @DoraHacks!
 >
 > Autonomous agents shouldn't run on static API keys or leak raw user PII.
 >
-> What it does live at `$0/mo` on Cloudflare Workers (pure Web Crypto Ed25519 + HKDF + SHA-256 Merkle proofs):
-> - Mints Zero-PII W3C `did:key` + `did:t3n` agent delegation VCs (0 raw PII bytes on-wire)
-> - Generates HKDF-salted Merkle selective-disclosure presentations (`is_kyb_verified=true`, `spend_limit_usd<=25`)
-> - Enforces a 6-gate deterministic firewall (spend cap, scope, PII/secret leak, prompt injection, instant revocation) + signed Ed25519 Audit Receipts
-> - Live Streamable HTTP MCP server (`/mcp`) for Claude Desktop & Cursor
+> Live at `$0/mo` on Cloudflare Workers + Persistent KV (pure Web Crypto Ed25519 + HKDF + SHA-256 Merkle proofs):
+> - Mints Zero-PII W3C `did:key` + `did:t3n` agent VCs (client-side blinded, 0 raw PII bytes on-wire)
+> - Proves KYB & `$25` spend caps via HKDF-salted Merkle selective disclosure
+> - Enforces a 6-gate deterministic firewall (spend cap, scope, PII/secret leak, prompt injection, KV-persisted revocation) + Ed25519 Audit Receipts
+> - Terminal 3 `T3N` Enclave Bridge + `z:<tid>:*` tenant map interop (`/api/t3n/status`, `/api/dids`)
+> - Live Streamable HTTP MCP server (`/mcp`) on the Official MCP Registry (`io.github.webinstudio-plugins/verifiable-agent-guard`)
 >
-> Try the live 30-second cryptographic workbench (no signup): https://verifiable-agent-guard.thenthenthen.workers.dev
-> Code (MIT, 46/46 tests): https://github.com/webinstudio-plugins/verifiable-agent-guard
+> Live Cockpit (zero signup): https://verifiable-agent-guard.thenthenthen.workers.dev
+> 1080p Demo Video: https://github.com/webinstudio-plugins/verifiable-agent-guard/releases/download/v1.1.0/verifiable-agent-guard-v1.1.0-demo.mp4
+> GitHub (MIT, 56/56 tests): https://github.com/webinstudio-plugins/verifiable-agent-guard
 >
 > #Terminal3 #AIAgents #ZeroPII #VerifiableCredentials #MCP #DoraHacks
