@@ -1,0 +1,21 @@
+{
+  "name": "verifiable-agent-guard",
+  "version": "1.0.0",
+  "description": "Zero-PII W3C DID/VC Selective-Disclosure Identity, Policy & Spend-Cap Firewall, and Streamable HTTP MCP Server for Autonomous AI Agents — Built by Webin Studio for the Terminal 3 Build+Scale Agent Micro Grant.",
+  "type": "module",
+  "private": false,
+  "license": "MIT",
+  "author": "Webin Studio (145-65-00656)",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --test tests/*.test.js",
+    "check": "node --check src/crypto.js src/vc.js src/firewall.js src/mcp.js src/telemetry.js src/ui.js src/worker.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

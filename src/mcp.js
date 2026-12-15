@@ -1,0 +1,356 @@
+/**
+ * VerifiableAgentGuard — Live Streamable HTTP MCP Server (JSON-RPC 2.0)
+ *
+ * Exposes 4 real cryptographic verification & policy tools so Claude, Cursor,
+ * and autonomous peer agents can verify DIDs, Ed25519 VCs, Zero-PII Selective
+ * Disclosure Presentations, and deterministic firewall policies natively.
+ */
+
+import { resolveDidDocument } from "./crypto.js";
+import { authorizeAgentAction } from "./firewall.js";
+import {
+  getTelemetrySnapshot,
+  recordGuardDecision,
+  recordMcpCall,
+  recordPresentationVerified,
+  recordVcVerified,
+} from "./telemetry.js";
+import {
+  DEFAULT_DISCLOSABLE_POLICY_KEYS,
+  SENSITIVE_PII_CLAIM_KEYS,
+  verifyAgentCredential,
+  verifySelectivePresentation,
+} from "./vc.js";
+
+export const MCP_PROTOCOL_VERSION = "2025-03-26";
+
+export const MCP_SERVER_INFO = {
+  name: "verifiable-agent-guard-mcp",
+  version: "1.0.0",
+  title: "VerifiableAgentGuard — Terminal 3 Zero-PII Agent Trust MCP",
+  vendor: "Webin Studio (145-65-00656)",
+};
+
+export const MCP_TOOLS = [
+  {
+    name: "t3_verify_agent_vc",
+    description:
+      "Cryptographically verify a W3C Ed25519 Autonomous Agent Verifiable Credential (did:key signature, temporal validity window, revocation status, and zero-PII envelope check).",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["credential"],
+      properties: {
+        credential: {
+          type: "object",
+          description: "The W3C Verifiable Credential v2.0 object to verify.",
+        },
+        revokedIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of revoked credential IDs to enforce.",
+        },
+        revocationProof: {
+          type: "object",
+          description: "Optional signed CredentialRevocationReceipt proving revocation across isolates.",
+        },
+      },
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "t3_verify_selective_presentation",
+    description:
+      "Verify a Zero-PII Selective Disclosure Verifiable Presentation: validates Issuer Ed25519 VC, Holder Ed25519 signature, replay challenge nonce, every HKDF-salted Merkle inclusion proof against claimsMerkleRoot, and zero raw PII exposure.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["presentation"],
+      properties: {
+        presentation: {
+          type: "object",
+          description: "The ZeroPiiSelectiveDisclosurePresentation object signed by the agent holder.",
+        },
+        expectedChallenge: {
+          type: "string",
+          description: "Optional verifier challenge nonce to prevent replay attacks.",
+        },
+        revokedIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional revoked credential IDs.",
+        },
+        revocationProof: {
+          type: "object",
+          description: "Optional signed CredentialRevocationReceipt.",
+        },
+      },
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "t3_check_agent_policy",
+    description:
+      "Run the 6-gate deterministic Agent Authorization Firewall (Ed25519 VC/VP + Merkle proof + KYB + revocation + capability scope match + spend-cap enforcement + outbound PII/secret leak scan + prompt-injection firewall) and return a signed Ed25519 Audit Receipt.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["presentation", "action"],
+      properties: {
+        presentation: {
+          type: "object",
+          description: "Zero-PII Selective Disclosure Presentation proving the agent's policy claims.",
+        },
+        action: {
+          type: "object",
+          required: ["toolName", "scope"],
+          properties: {
+            toolName: { type: "string", description: "Target tool or API action name." },
+            scope: { type: "string", description: "Requested capability scope (e.g. read:sec_filings)." },
+            estimatedUsd: { type: "number", description: "Estimated USD execution cost for spend-cap enforcement." },
+            toolArgs: {
+              description: "Outbound tool arguments scanned for PII, secrets, and prompt-injection payloads.",
+            },
+            rationale: { type: "string", description: "Optional agent rationale text scanned for injection." },
+          },
+        },
+        revokedIds: { type: "array", items: { type: "string" } },
+        revocationProof: { type: "object" },
+      },
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "t3_inspect_did_document",
+    description:
+      "Resolve any W3C did:key Ed25519 identifier (did:key:z6Mk...) into a W3C DID Core 1.0 Document with Multikey, publicKeyJwk, verification relationships, and Terminal 3 T3N interoperability metadata (did:t3n:agent alias).",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["did"],
+      properties: {
+        did: {
+          type: "string",
+          description: "W3C Ed25519 did:key identifier (e.g. did:key:z6Mk...).",
+        },
+      },
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+];
+
+export const MCP_RESOURCES = [
+  {
+    uri: "t3://guard/policy-schema",
+    name: "VerifiableAgentGuard Zero-PII Policy Schema",
+    description: "Disclosable policy keys, shielded PII claim keys, and 6-gate firewall specification.",
+    mimeType: "application/json",
+  },
+  {
+    uri: "t3://guard/telemetry",
+    name: "Live Agent DID & Guard Telemetry Snapshot",
+    description: "Real-time count of unique agent DIDs, verifications, shielded PII claims, and firewall blocks.",
+    mimeType: "application/json",
+  },
+];
+
+function jsonRpcResult(id, result) {
+  return { jsonrpc: "2.0", id, result };
+}
+
+function jsonRpcError(id, code, message, data = undefined) {
+  const error = { code, message };
+  if (data !== undefined) error.data = data;
+  return { jsonrpc: "2.0", id: id ?? null, error };
+}
+
+async function executeMcpTool(name, args = {}) {
+  switch (name) {
+    case "t3_verify_agent_vc": {
+      if (!args || typeof args.credential !== "object") {
+        throw Object.assign(new Error("Missing required object argument: credential"), { code: -32602 });
+      }
+      const result = await verifyAgentCredential({
+        credential: args.credential,
+        revokedIds: args.revokedIds,
+        revocationProof: args.revocationProof,
+      });
+      recordVcVerified({ credentialId: result.credentialId, valid: result.valid });
+      return result;
+    }
+    case "t3_verify_selective_presentation": {
+      if (!args || typeof args.presentation !== "object") {
+        throw Object.assign(new Error("Missing required object argument: presentation"), { code: -32602 });
+      }
+      const result = await verifySelectivePresentation({
+        presentation: args.presentation,
+        expectedChallenge: args.expectedChallenge || null,
+        revokedIds: args.revokedIds,
+        revocationProof: args.revocationProof,
+      });
+      recordPresentationVerified({ presentationId: result.presentationId, valid: result.valid });
+      return result;
+    }
+    case "t3_check_agent_policy": {
+      if (!args || typeof args.presentation !== "object" || typeof args.action !== "object") {
+        throw Object.assign(new Error("Missing required object arguments: presentation and action"), {
+          code: -32602,
+        });
+      }
+      const result = await authorizeAgentAction({
+        presentation: args.presentation,
+        action: args.action,
+        revokedIds: args.revokedIds,
+        revocationProof: args.revocationProof,
+      });
+      recordGuardDecision(result);
+      return result;
+    }
+    case "t3_inspect_did_document": {
+      if (!args || typeof args.did !== "string" || !args.did.trim()) {
+        throw Object.assign(new Error("Missing required string argument: did"), { code: -32602 });
+      }
+      return resolveDidDocument(args.did.trim());
+    }
+    default:
+      throw Object.assign(new Error(`Unknown MCP tool: ${name}`), { code: -32601 });
+  }
+}
+
+export async function handleMcpJsonRpc(payload) {
+  if (!payload || typeof payload !== "object" || payload.jsonrpc !== "2.0" || typeof payload.method !== "string") {
+    return {
+      status: 400,
+      body: jsonRpcError(payload?.id ?? null, -32600, "Invalid JSON-RPC 2.0 request"),
+    };
+  }
+
+  const { id, method, params = {} } = payload;
+
+  // Notifications have no id and expect HTTP 202 Accepted with empty body
+  if (method.startsWith("notifications/") && id === undefined) {
+    recordMcpCall(method);
+    return { status: 202, body: null };
+  }
+
+  try {
+    switch (method) {
+      case "initialize": {
+        recordMcpCall(method);
+        return {
+          status: 200,
+          body: jsonRpcResult(id, {
+            protocolVersion: params?.protocolVersion || MCP_PROTOCOL_VERSION,
+            capabilities: {
+              tools: { listChanged: false },
+              resources: { subscribe: false, listChanged: false },
+            },
+            serverInfo: MCP_SERVER_INFO,
+            instructions:
+              "Use t3_inspect_did_document, t3_verify_agent_vc, t3_verify_selective_presentation, and t3_check_agent_policy to verify peer autonomous agent credentials and enforce zero-PII spend-cap policies.",
+          }),
+        };
+      }
+      case "ping": {
+        recordMcpCall(method);
+        return { status: 200, body: jsonRpcResult(id, { ok: true, timestamp: new Date().toISOString() }) };
+      }
+      case "tools/list": {
+        recordMcpCall(method);
+        return { status: 200, body: jsonRpcResult(id, { tools: MCP_TOOLS }) };
+      }
+      case "tools/call": {
+        const toolName = params?.name;
+        const toolArgs = params?.arguments ?? {};
+        if (typeof toolName !== "string") {
+          return {
+            status: 200,
+            body: jsonRpcError(id, -32602, "params.name must be a tool name string"),
+          };
+        }
+        recordMcpCall(method, toolName);
+        const toolOutput = await executeMcpTool(toolName, toolArgs);
+        return {
+          status: 200,
+          body: jsonRpcResult(id, {
+            content: [{ type: "text", text: JSON.stringify(toolOutput, null, 2) }],
+            structuredContent: toolOutput,
+            isError: false,
+          }),
+        };
+      }
+      case "resources/list": {
+        recordMcpCall(method);
+        return { status: 200, body: jsonRpcResult(id, { resources: MCP_RESOURCES }) };
+      }
+      case "resources/read": {
+        recordMcpCall(method);
+        const uri = params?.uri;
+        if (uri === "t3://guard/policy-schema") {
+          const schemaDoc = {
+            schema: "t3n-agent-policy-schema/v1",
+            disclosablePolicyKeys: DEFAULT_DISCLOSABLE_POLICY_KEYS,
+            shieldedPiiClaimKeys: Array.from(SENSITIVE_PII_CLAIM_KEYS),
+            gates: [
+              "1. Ed25519 VC + Holder VP + Salted Merkle Disclosure Proofs",
+              "2. Zero-PII KYB Principal Trust Assertion",
+              "3. Capability Scope Match",
+              "4. Deterministic Spend-Cap Enforcement",
+              "5. Outbound PII & Secret Leak Firewall (Luhn, SSN, RRN, Email, Keys, JWT)",
+              "6. Prompt-Injection & Policy-Override Firewall",
+            ],
+          };
+          return {
+            status: 200,
+            body: jsonRpcResult(id, {
+              contents: [{ uri, mimeType: "application/json", text: JSON.stringify(schemaDoc, null, 2) }],
+            }),
+          };
+        }
+        if (uri === "t3://guard/telemetry") {
+          return {
+            status: 200,
+            body: jsonRpcResult(id, {
+              contents: [
+                {
+                  uri,
+                  mimeType: "application/json",
+                  text: JSON.stringify(getTelemetrySnapshot(), null, 2),
+                },
+              ],
+            }),
+          };
+        }
+        return { status: 200, body: jsonRpcError(id, -32002, `Resource not found: ${uri}`) };
+      }
+      default:
+        return { status: 200, body: jsonRpcError(id, -32601, `Method not found: ${method}`) };
+    }
+  } catch (err) {
+    const code = typeof err?.code === "number" ? err.code : -32603;
+    return {
+      status: 200,
+      body: jsonRpcError(id, code, err?.message || "Internal MCP error"),
+    };
+  }
+}

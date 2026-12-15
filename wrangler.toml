@@ -1,0 +1,13 @@
+name = "verifiable-agent-guard"
+main = "src/worker.js"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+[observability]
+enabled = true
+
+[vars]
+APP_NAME = "VerifiableAgentGuard"
+APP_VERSION = "1.0.0"
+ISSUER_ORG = "Webin Studio"
+T3_NETWORK_MODE = "t3n-interop-v1"
