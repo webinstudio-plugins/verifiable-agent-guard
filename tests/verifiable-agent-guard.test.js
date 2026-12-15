@@ -1066,6 +1066,7 @@ describe("6. Terminal 3 (T3N) Enclave Adapter, Persistent KV Telemetry & DID Dir
     const manifest = JSON.parse(readFileSync(new URL("../server.json", import.meta.url), "utf8"));
     assert.equal(manifest.name, "io.github.webinstudio-plugins/verifiable-agent-guard");
     assert.equal(manifest.version, "1.1.0");
+    assert.ok(manifest.description.length <= 100, "MCP Registry requires description <= 100 chars");
     assert.equal(manifest.remotes[0].type, "streamable-http");
     assert.equal(manifest.remotes[0].url, "https://verifiable-agent-guard.thenthenthen.workers.dev/mcp");
   });
