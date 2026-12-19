@@ -54,7 +54,7 @@
 >
 > Measurable traction and persistent analytics:
 > - Backed by Cloudflare KV (`TELEMETRY_KV`), so metrics persist across Worker cold starts.
-> - The live dashboard (https://verifiable-agent-guard.thenthenthen.workers.dev) and JSON endpoints (`/api/telemetry`, `/api/dids`, `/api/vc/status`) report real-time counts of unique Agent DIDs (12 minted, 13 total with Authority as of `2026-12-18`), Ed25519 VCs and selective VPs verified (17), PII fields shielded (96 with 0 leaked), firewall decisions (12 evaluations: 4 Allow, 8 Block), and live Streamable HTTP MCP JSON-RPC calls (3,792+).
+> - The live dashboard at https://verifiable-agent-guard.thenthenthen.workers.dev and JSON endpoints (`/api/telemetry`, `/api/dids`, `/api/vc/status`) report real-time counts of unique Agent DIDs (12 minted, 13 total with Authority as of `2026-12-19`), Ed25519 VCs and selective VPs verified (17), PII fields shielded (96 with 0 leaked), firewall decisions (12 evaluations: 4 Allow, 8 Block), and live Streamable HTTP MCP JSON-RPC calls (3,812+).
 > - Verified by 68/68 automated tests (`node --test`) with green GitHub Actions CI across Node 20 and 22 and zero external runtime dependencies.
 
 ### Q3. "Why does your solution need agentic governance and security? How are you using Terminal 3 (T3) for this?"
@@ -78,7 +78,7 @@
 > 1. Trinity TEE contract deployment (`z:verifiable-agent-guard`): compile the 6-gate policy and spend-cap authority into a Rust-to-WASM tenant contract deployed inside Terminal 3's hardware-attested Trinity TEE (`Intel TDX` / `AMD SEV-SNP`) using `@terminal3/t3n-sdk` `TenantClient.contracts` and sealed `z:<tid>:secrets` maps so downstream API credentials never touch the agent host.
 > 2. BBS+ unlinkable predicates and metered x402 settlement: pair Terminal 3's BBS+ zero-knowledge selective disclosure (`Terminal-3/bbs-signatures`) with Circle x402 bounded micro-payments so agents settle per-call USDC expenses strictly inside verified session budgets.
 > 3. Distribution and visibility (20% rubric):
->    - Published on the Official MCP Registry (`io.github.webinstudio-plugins/verifiable-agent-guard`) for discovery by Claude Desktop and Cursor builders (3,792+ live MCP calls recorded in KV).
+>    - Published on the Official MCP Registry (`io.github.webinstudio-plugins/verifiable-agent-guard`) for discovery by Claude Desktop and Cursor builders (3,812+ live MCP calls recorded in KV).
 >    - Open-source MIT repository (68/68 automated tests, green CI) with a 66-second 1080p walkthrough video and public launch post tagging `@terminal3io` on X/Twitter and developer communities.
 >    - Grant funds and T3 scaling credits will cover public DID/VC verification capacity and developer onboarding templates in Terminal 3's curated Agent Directory.
 

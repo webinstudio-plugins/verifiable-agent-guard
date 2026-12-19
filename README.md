@@ -60,7 +60,7 @@ Autonomous AI agents increasingly query financial filings, execute bounded API t
 ## 30-Second Judge Verification Guide
 
 ### Option A — Interactive Browser Walkthrough (Zero Setup)
-1. Open **https://verifiable-agent-guard.thenthenthen.workers.dev**.
+1. Open the live cockpit at https://verifiable-agent-guard.thenthenthen.workers.dev in any browser.
 2. Observe the live persistent KV telemetry, canonical Authority `did:key` & `did:t3n`, Local Vault (`4 Shielded PII Claims · Never Sent`) vs On-Wire W3C VC & VP (`0 Raw PII Bytes`), and `4 / 4 VERIFIED` Merkle inclusion proofs.
 3. Click any of the 5 Policy Firewall attack presets (**Authorized SEC Query**, **Over Spend-Cap `$420 > $25`**, **Outbound PII & Secret Exfiltration**, **Prompt Injection Override**, **Revoked Credential Attack**) and verify the Ed25519 Audit Receipt signature.
 4. Scroll to **04 MCP Inspector** and run live JSON-RPC 2.0 `POST /mcp` calls.
