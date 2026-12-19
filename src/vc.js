@@ -15,6 +15,7 @@
 import {
   buildSaltedClaimMerkleTree,
   bytesToHex,
+  canonicalize,
   deriveT3nAlias,
   didKeyToPublicKeyBytes,
   extractMerkleProof,
@@ -23,10 +24,49 @@ import {
   importEd25519PublicKeyFromDid,
   randomId,
   resolveDidDocument,
+  sha256Hex,
   signCanonicalObject,
   verifyCanonicalObjectSignature,
   verifyClaimMerkleProof,
 } from "./crypto.js";
+
+const RAW_PII_ENVELOPE_PATTERNS = [
+  /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/,
+  /\b(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}\b/,
+  /\b\d{6}-[1-4]\d{6}\b/,
+  /-----BEGIN\s+[A-Z0-9\s]*PRIVATE\s+KEY-----/i,
+  /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b/,
+];
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseNowMs(nowIso) {
+  if (nowIso === null || nowIso === undefined || nowIso === "") {
+    return Date.now();
+  }
+  if (typeof nowIso !== "string") {
+    throw Object.assign(new Error("nowIso must be a valid ISO-8601 timestamp string"), { status: 400 });
+  }
+  const ms = Date.parse(nowIso);
+  if (!Number.isFinite(ms)) {
+    throw Object.assign(new Error("Invalid nowIso timestamp"), { status: 400 });
+  }
+  return ms;
+}
+
+async function verifyProofEnvelopeMetadata(unsignedDoc, proof, expectedSignerDid) {
+  if (!isPlainObject(proof)) return false;
+  if (typeof proof.verificationMethod === "string" && !proof.verificationMethod.startsWith(`${expectedSignerDid}#`)) {
+    return false;
+  }
+  if (typeof proof.payloadSha256 === "string") {
+    const expectedHash = await sha256Hex(canonicalize(unsignedDoc));
+    if (proof.payloadSha256 !== expectedHash) return false;
+  }
+  return true;
+}
 
 const AUTHORITY_KV_KEY = "vag:authority:demo:v1";
 const REVOKED_KV_PREFIX = "vag:revoked:";
@@ -127,21 +167,25 @@ export function isRevokedInRegistry(credentialId) {
   return revokedCredentialMap.has(credentialId);
 }
 
-export async function isRevokedPersisted(credentialId, env = null) {
-  if (!credentialId) return false;
-  if (revokedCredentialMap.has(credentialId)) return true;
+export async function getRevocationRecordPersisted(credentialId, env = null) {
+  if (!credentialId || typeof credentialId !== "string") return null;
+  if (revokedCredentialMap.has(credentialId)) return revokedCredentialMap.get(credentialId);
   const kv = env?.TELEMETRY_KV;
-  if (!kv) return false;
+  if (!kv) return null;
   try {
     const val = await kv.get(`${REVOKED_KV_PREFIX}${credentialId}`, "json");
     if (val && val.credentialId === credentialId) {
       revokedCredentialMap.set(credentialId, val);
-      return true;
+      return val;
     }
   } catch {
-    return false;
+    return null;
   }
-  return false;
+  return null;
+}
+
+export async function isRevokedPersisted(credentialId, env = null) {
+  return Boolean(await getRevocationRecordPersisted(credentialId, env));
 }
 
 export function clearRevocationRegistryForTests() {
@@ -210,7 +254,7 @@ export async function issueAgentCredential(options = {}, customAuthority = null,
   };
 
   const merkleTree = await buildSaltedClaimMerkleTree(allClaims, credentialId);
-  const statusListIndex = Math.floor(Math.random() * 65535);
+  const statusListIndex = crypto.getRandomValues(new Uint32Array(1))[0] % 65536;
 
   const unsignedCredential = {
     "@context": [
@@ -338,12 +382,20 @@ export async function revokeCredential(
 
 /**
  * Verifies a portable signed Revocation Receipt if provided by caller/client.
+ * When `expectedIssuerDid` is supplied, enforces that only the credential's own issuer
+ * can produce a valid revocation receipt (preventing third-party revocation spoofing).
  */
-export async function verifyRevocationProof(revocationProof, expectedCredentialId) {
-  if (!revocationProof || typeof revocationProof !== "object") return false;
-  if (revocationProof.credentialId !== expectedCredentialId) return false;
-  if (!revocationProof.proof?.proofValue || !revocationProof.revokedBy) return false;
+export async function verifyRevocationProof(revocationProof, expectedCredentialId, expectedIssuerDid = null) {
+  if (!isPlainObject(revocationProof)) return false;
+  if (revocationProof.type !== "CredentialRevocationReceipt") return false;
+  if (typeof expectedCredentialId !== "string" || !expectedCredentialId || revocationProof.credentialId !== expectedCredentialId) {
+    return false;
+  }
+  if (!revocationProof.proof?.proofValue || typeof revocationProof.revokedBy !== "string") return false;
+  if (expectedIssuerDid && revocationProof.revokedBy !== expectedIssuerDid) return false;
   const unsigned = stripProof(revocationProof);
+  const metaOk = await verifyProofEnvelopeMetadata(unsigned, revocationProof.proof, revocationProof.revokedBy);
+  if (!metaOk) return false;
   return verifyCanonicalObjectSignature(unsigned, revocationProof.proof.proofValue, revocationProof.revokedBy);
 }
 
@@ -360,7 +412,7 @@ export async function verifyAgentCredential({
   const checks = [];
   const reasons = [];
 
-  if (!credential || typeof credential !== "object") {
+  if (!isPlainObject(credential)) {
     return {
       valid: false,
       reasons: ["MISSING_CREDENTIAL"],
@@ -368,14 +420,38 @@ export async function verifyAgentCredential({
     };
   }
 
+  const nowMs = parseNowMs(nowIso);
   const issuerDid = credential.issuer;
-  const subjectDid = credential.credentialSubject?.id;
-  const credentialId = credential.id;
+  const subjectObj = isPlainObject(credential.credentialSubject) ? credential.credentialSubject : null;
+  const subjectDid = subjectObj?.id;
+  const credentialId = typeof credential.id === "string" && credential.id.trim() ? credential.id : null;
   const proofValue = credential.proof?.proofValue;
+
+  const hasValidType = Array.isArray(credential.type) && credential.type.includes("VerifiableCredential");
+  let subjectDidValid = false;
+  if (typeof subjectDid === "string" && !subjectDid.includes("#")) {
+    try {
+      didKeyToPublicKeyBytes(subjectDid);
+      subjectDidValid = true;
+    } catch {
+      subjectDidValid = false;
+    }
+  }
+  if (!credentialId || !hasValidType || !subjectObj || !subjectDidValid) {
+    reasons.push("MALFORMED_CREDENTIAL_STRUCTURE");
+    checks.push({
+      name: "credential_structure",
+      passed: false,
+      detail: "Credential must include string id, VerifiableCredential type, and valid Ed25519 did:key subject",
+    });
+  }
 
   // 1. DID Resolution
   let didDocument = null;
   try {
+    if (typeof issuerDid !== "string" || issuerDid.includes("#")) {
+      throw new Error("Issuer DID must be a bare did:key identifier");
+    }
     didDocument = await resolveDidDocument(issuerDid);
     checks.push({ name: "issuer_did_resolution", passed: true, detail: `Resolved ${issuerDid}` });
   } catch (err) {
@@ -383,27 +459,28 @@ export async function verifyAgentCredential({
     checks.push({ name: "issuer_did_resolution", passed: false, detail: err.message });
   }
 
-  // 2. Ed25519 Signature Verification
+  // 2. Ed25519 Signature & Proof Envelope Verification
   let signatureValid = false;
   if (didDocument && typeof proofValue === "string") {
     const unsigned = stripProof(credential);
-    signatureValid = await verifyCanonicalObjectSignature(unsigned, proofValue, issuerDid);
+    const metaOk = await verifyProofEnvelopeMetadata(unsigned, credential.proof, issuerDid);
+    signatureValid = metaOk && (await verifyCanonicalObjectSignature(unsigned, proofValue, issuerDid));
   }
   checks.push({
     name: "ed25519_issuer_signature",
     passed: signatureValid,
     detail: signatureValid
       ? "Ed25519 DataIntegrityProof cryptographically verified against issuer did:key"
-      : "Ed25519 signature verification failed (tampered payload or mismatched key)",
+      : "Ed25519 signature verification failed (tampered payload, metadata, or mismatched key)",
   });
   if (!signatureValid) reasons.push("INVALID_ISSUER_SIGNATURE");
 
   // 3. Validity Window
-  const nowMs = nowIso ? Date.parse(nowIso) : Date.now();
   const validFromMs = Date.parse(credential.validFrom || "");
   const validUntilMs = Date.parse(credential.validUntil || "");
-  const notBeforeOk = Number.isFinite(validFromMs) && nowMs >= validFromMs - 5000;
-  const notExpiredOk = Number.isFinite(validUntilMs) && nowMs <= validUntilMs;
+  const windowOrdered = Number.isFinite(validFromMs) && Number.isFinite(validUntilMs) && validFromMs <= validUntilMs;
+  const notBeforeOk = windowOrdered && nowMs >= validFromMs - 5000;
+  const notExpiredOk = windowOrdered && nowMs <= validUntilMs;
   const temporalValid = notBeforeOk && notExpiredOk;
   checks.push({
     name: "temporal_validity",
@@ -414,10 +491,16 @@ export async function verifyAgentCredential({
   });
   if (!temporalValid) reasons.push(notExpiredOk ? "CREDENTIAL_NOT_YET_VALID" : "CREDENTIAL_EXPIRED");
 
-  // 4. Revocation Check (live registry + persistent KV + caller revokedIds + cryptographic revocationProof)
-  const listedRevoked = Array.isArray(revokedIds) && revokedIds.includes(credentialId);
-  const registryOrKvRevoked = await isRevokedPersisted(credentialId, env);
-  const proofRevoked = revocationProof ? await verifyRevocationProof(revocationProof, credentialId) : false;
+  // 4. Revocation Check (live registry + persistent KV + caller revokedIds + issuer-bound cryptographic revocationProof)
+  const listedRevoked = Boolean(credentialId && Array.isArray(revokedIds) && revokedIds.includes(credentialId));
+  const registryRecord = credentialId ? await getRevocationRecordPersisted(credentialId, env) : null;
+  const registryOrKvRevoked = Boolean(
+    registryRecord && (!issuerDid || !registryRecord.revokedBy || registryRecord.revokedBy === issuerDid)
+  );
+  const proofRevoked =
+    revocationProof && credentialId
+      ? await verifyRevocationProof(revocationProof, credentialId, issuerDid)
+      : false;
   const isRevoked = listedRevoked || registryOrKvRevoked || proofRevoked;
   checks.push({
     name: "revocation_status",
@@ -429,15 +512,17 @@ export async function verifyAgentCredential({
   if (isRevoked) reasons.push("CREDENTIAL_REVOKED");
 
   // 5. Zero-PII On-Wire Envelope Audit
-  const envelopeJson = JSON.stringify(credential);
-  const hasRawPiiFieldInSubject = Object.keys(credential.credentialSubject || {}).some((k) =>
+  const subjectJson = JSON.stringify(subjectObj || {});
+  const hasRawPiiFieldInSubject = Object.keys(subjectObj || {}).some((k) =>
     SENSITIVE_PII_CLAIM_KEYS.has(k)
   );
+  const hasRawPiiValueInSubject = RAW_PII_ENVELOPE_PATTERNS.some((re) => re.test(subjectJson));
+  const merkleRoot = subjectObj?.claimsMerkleRoot;
   const zeroPiiEnvelope =
     !hasRawPiiFieldInSubject &&
-    typeof credential.credentialSubject?.claimsMerkleRoot === "string" &&
-    credential.credentialSubject.claimsMerkleRoot.length === 64 &&
-    !envelopeJson.includes("@webinstudio.example");
+    !hasRawPiiValueInSubject &&
+    typeof merkleRoot === "string" &&
+    /^[0-9a-f]{64}$/i.test(merkleRoot);
   checks.push({
     name: "zero_pii_envelope",
     passed: zeroPiiEnvelope,
@@ -452,7 +537,7 @@ export async function verifyAgentCredential({
     credentialId,
     issuerDid,
     subjectDid,
-    claimsMerkleRoot: credential.credentialSubject?.claimsMerkleRoot || null,
+    claimsMerkleRoot: merkleRoot || null,
     reasons,
     checks,
     verifiedAt: new Date(nowMs).toISOString(),
@@ -470,11 +555,18 @@ export async function createSelectivePresentation({
   domain = "verifiable-agent-guard.t3n",
   allowPiiDisclosure = false,
 }) {
-  if (!credential || !claimVault || !claimVault.claims || !claimVault.merkleProofs) {
-    throw new Error("Both credential and claimVault are required to build a selective presentation");
+  if (!isPlainObject(credential) || !isPlainObject(claimVault) || !isPlainObject(claimVault.claims) || !isPlainObject(claimVault.merkleProofs)) {
+    throw Object.assign(new Error("Both credential and claimVault are required to build a selective presentation"), { status: 400 });
+  }
+  const subjectDid = credential.credentialSubject?.id;
+  if (typeof subjectDid !== "string" || !subjectDid.startsWith("did:key:z")) {
+    throw Object.assign(new Error("credential.credentialSubject.id must be a valid did:key identifier"), { status: 400 });
+  }
+  if (claimVault.holderDid && claimVault.holderDid !== subjectDid) {
+    throw Object.assign(new Error("claimVault.holderDid does not match credential subject DID"), { status: 400 });
   }
   if (!Array.isArray(discloseKeys) || discloseKeys.length === 0) {
-    throw new Error("discloseKeys must be a non-empty array");
+    throw Object.assign(new Error("discloseKeys must be a non-empty array"), { status: 400 });
   }
 
   const requestedUnique = [...new Set(discloseKeys.map((k) => String(k).trim()).filter(Boolean))];
@@ -488,10 +580,17 @@ export async function createSelectivePresentation({
       continue;
     }
     if (!(key in claimVault.claims) || !claimVault.merkleProofs[key]) {
-      throw new Error(`Requested claim key is not present in claimVault: ${key}`);
+      throw Object.assign(new Error(`Requested claim key is not present in claimVault: ${key}`), { status: 400 });
     }
     disclosedClaims[key] = claimVault.claims[key];
     disclosureProofs[key] = claimVault.merkleProofs[key];
+  }
+
+  if (Object.keys(disclosedClaims).length === 0) {
+    throw Object.assign(
+      new Error("At least one non-PII claim must remain after filtering shielded PII keys"),
+      { status: 400 }
+    );
   }
 
   const allCommittedKeys = credential.credentialSubject?.committedClaimKeys || Object.keys(claimVault.claims).sort();
@@ -570,13 +669,15 @@ export async function verifySelectivePresentation({
   const checks = [];
   const reasons = [];
 
-  if (!presentation || typeof presentation !== "object" || !presentation.verifiableCredential) {
+  if (!isPlainObject(presentation) || !isPlainObject(presentation.verifiableCredential)) {
     return {
       valid: false,
       reasons: ["MISSING_PRESENTATION"],
       checks: [{ name: "presentation_structure", passed: false, detail: "Presentation or embedded VC missing" }],
     };
   }
+
+  const nowMs = parseNowMs(nowIso);
 
   // 1. Embedded VC verification
   const vcResult = await verifyAgentCredential({
@@ -610,13 +711,20 @@ export async function verifySelectivePresentation({
   if (!holderMatches) reasons.push("HOLDER_SUBJECT_MISMATCH");
 
   let holderSigValid = false;
-  if (holderMatches && presentation.proof?.proofValue) {
+  if (holderMatches && typeof presentation.proof?.proofValue === "string") {
     const unsignedVp = stripProof(presentation);
-    holderSigValid = await verifyCanonicalObjectSignature(
-      unsignedVp,
-      presentation.proof.proofValue,
-      presentation.holder
-    );
+    const challengeEnvelopeConsistent =
+      presentation.proof.challenge === undefined || presentation.proof.challenge === presentation.challenge;
+    const metaOk =
+      challengeEnvelopeConsistent &&
+      (await verifyProofEnvelopeMetadata(unsignedVp, presentation.proof, presentation.holder));
+    holderSigValid =
+      metaOk &&
+      (await verifyCanonicalObjectSignature(
+        unsignedVp,
+        presentation.proof.proofValue,
+        presentation.holder
+      ));
   }
   checks.push({
     name: "ed25519_holder_signature",
@@ -641,14 +749,18 @@ export async function verifySelectivePresentation({
   }
 
   // 4. Merkle inclusion proof verification for EVERY disclosed claim
-  const sd = presentation.selectiveDisclosure || {};
+  const sd = isPlainObject(presentation.selectiveDisclosure) ? presentation.selectiveDisclosure : {};
   const expectedRoot = presentation.verifiableCredential.credentialSubject?.claimsMerkleRoot;
-  const disclosedClaims = sd.disclosedClaims || {};
-  const disclosureProofs = sd.disclosureProofs || {};
+  const disclosedClaims = isPlainObject(sd.disclosedClaims) ? sd.disclosedClaims : {};
+  const disclosureProofs = isPlainObject(sd.disclosureProofs) ? sd.disclosureProofs : {};
   const disclosedKeys = Object.keys(disclosedClaims);
 
   const merkleAudit = [];
-  let allMerkleValid = disclosedKeys.length > 0 && typeof expectedRoot === "string";
+  const rootConsistent =
+    typeof expectedRoot === "string" &&
+    /^[0-9a-f]{64}$/i.test(expectedRoot) &&
+    (sd.claimsMerkleRoot === undefined || sd.claimsMerkleRoot === expectedRoot);
+  let allMerkleValid = disclosedKeys.length > 0 && rootConsistent;
 
   for (const key of disclosedKeys) {
     const proof = disclosureProofs[key];
@@ -680,7 +792,7 @@ export async function verifySelectivePresentation({
     name: "zero_pii_disclosure_audit",
     passed: zeroPiiDisclosed,
     detail: zeroPiiDisclosed
-      ? `0 PII fields disclosed (${(sd.hiddenClaimKeys || []).length} private claims cryptographically shielded)`
+      ? `0 PII fields disclosed (${(Array.isArray(sd.hiddenClaimKeys) ? sd.hiddenClaimKeys : []).length} private claims cryptographically shielded)`
       : `PII fields exposed in presentation: ${leakedPiiKeys.join(", ")}`,
   });
   if (!zeroPiiDisclosed) reasons.push("PII_DISCLOSED_IN_PRESENTATION");
@@ -693,11 +805,11 @@ export async function verifySelectivePresentation({
     issuerDid: vcResult.issuerDid,
     claimsMerkleRoot: expectedRoot,
     disclosedClaims,
-    hiddenClaimCount: (sd.hiddenClaimKeys || []).length,
+    hiddenClaimCount: (Array.isArray(sd.hiddenClaimKeys) ? sd.hiddenClaimKeys : []).length,
     zeroPiiDisclosed,
     merkleAudit,
     reasons: [...new Set(reasons)],
     checks,
-    verifiedAt: new Date(nowIso ? Date.parse(nowIso) : Date.now()).toISOString(),
+    verifiedAt: new Date(nowMs).toISOString(),
   };
 }

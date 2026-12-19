@@ -127,6 +127,10 @@ export const MCP_TOOLS = [
             rationale: { type: "string", description: "Optional agent rationale text scanned for injection." },
           },
         },
+        expectedChallenge: {
+          type: "string",
+          description: "Optional verifier challenge nonce to prevent presentation replay.",
+        },
         revokedIds: { type: "array", items: { type: "string" } },
         revocationProof: { type: "object" },
       },
@@ -193,10 +197,19 @@ function jsonRpcError(id, code, message, data = undefined) {
   return { jsonrpc: "2.0", id: id ?? null, error };
 }
 
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+const KNOWN_MCP_TOOLS = new Set(MCP_TOOLS.map((t) => t.name));
+
 async function executeMcpTool(name, args = {}, env = null) {
+  if (!isPlainObject(args)) {
+    throw Object.assign(new Error("Tool arguments must be a JSON object"), { code: -32602 });
+  }
   switch (name) {
     case "t3_verify_agent_vc": {
-      if (!args || typeof args.credential !== "object") {
+      if (!isPlainObject(args.credential)) {
         throw Object.assign(new Error("Missing required object argument: credential"), { code: -32602 });
       }
       const result = await verifyAgentCredential({
@@ -209,7 +222,7 @@ async function executeMcpTool(name, args = {}, env = null) {
       return result;
     }
     case "t3_verify_selective_presentation": {
-      if (!args || typeof args.presentation !== "object") {
+      if (!isPlainObject(args.presentation)) {
         throw Object.assign(new Error("Missing required object argument: presentation"), { code: -32602 });
       }
       const result = await verifySelectivePresentation({
@@ -223,7 +236,7 @@ async function executeMcpTool(name, args = {}, env = null) {
       return result;
     }
     case "t3_check_agent_policy": {
-      if (!args || typeof args.presentation !== "object" || typeof args.action !== "object") {
+      if (!isPlainObject(args.presentation) || !isPlainObject(args.action)) {
         throw Object.assign(new Error("Missing required object arguments: presentation and action"), {
           code: -32602,
         });
@@ -231,6 +244,7 @@ async function executeMcpTool(name, args = {}, env = null) {
       const result = await authorizeAgentAction({
         presentation: args.presentation,
         action: args.action,
+        expectedChallenge: args.expectedChallenge || null,
         revokedIds: args.revokedIds,
         revocationProof: args.revocationProof,
         env,
@@ -240,10 +254,14 @@ async function executeMcpTool(name, args = {}, env = null) {
       return result;
     }
     case "t3_inspect_did_document": {
-      if (!args || typeof args.did !== "string" || !args.did.trim()) {
+      if (typeof args.did !== "string" || !args.did.trim()) {
         throw Object.assign(new Error("Missing required string argument: did"), { code: -32602 });
       }
-      return resolveDidDocument(args.did.trim());
+      try {
+        return await resolveDidDocument(args.did.trim());
+      } catch (err) {
+        throw Object.assign(new Error(err?.message || "Invalid did:key identifier"), { code: -32602 });
+      }
     }
     default:
       throw Object.assign(new Error(`Unknown MCP tool: ${name}`), { code: -32601 });
@@ -294,14 +312,21 @@ export async function handleMcpJsonRpc(payload, env = null) {
       case "tools/call": {
         const toolName = params?.name;
         const toolArgs = params?.arguments ?? {};
-        if (typeof toolName !== "string") {
+        if (typeof toolName !== "string" || !toolName.trim()) {
           return {
             status: 200,
             body: jsonRpcError(id, -32602, "params.name must be a tool name string"),
           };
         }
-        await recordMcpCall(method, toolName, env);
+        if (!KNOWN_MCP_TOOLS.has(toolName)) {
+          await recordMcpCall(method, null, env, { logToFeed: false });
+          return {
+            status: 200,
+            body: jsonRpcError(id, -32601, `Unknown MCP tool: ${toolName}`),
+          };
+        }
         const toolOutput = await executeMcpTool(toolName, toolArgs, env);
+        await recordMcpCall(method, toolName, env, { logToFeed: true });
         return {
           status: 200,
           body: jsonRpcResult(id, {

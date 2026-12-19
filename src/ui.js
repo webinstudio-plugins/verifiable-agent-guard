@@ -610,7 +610,7 @@ function renderProof() {
   const audit = verification?.merkleAudit || [];
   const proofs = presentation?.selectiveDisclosure.disclosureProofs;
   $("public").innerHTML = Object.entries(values).map(([key,value]) => {
-    const display = key === "spend_limit_usd" ? "$" + value.toFixed(2) :
+    const display = key === "spend_limit_usd" && typeof value === "number" ? "$" + value.toFixed(2) :
       Array.isArray(value) ? value.length + " scopes" : value;
     return '<div class="kv"><span>' + escHtml(key) + '</span><b>' + escHtml(display) + '</b></div>';
   }).join("");
@@ -712,7 +712,7 @@ function renderDecision(result, scenario) {
   $("verdict").className = "verdict " + tone;
   $("verdict").innerHTML = !receipt ? "Awaiting evaluation" :
     svg(result.allowed ? "shield" : "ban") + '<div><strong>' + escHtml(result.decision) +
-    '</strong><div class="mono">' + escHtml(receipt.toolName) + " · $" + escHtml(receipt.estimatedUsd.toFixed(2)) +
+    '</strong><div class="mono">' + escHtml(receipt.toolName) + " · $" + escHtml(typeof receipt.estimatedUsd === "number" ? receipt.estimatedUsd.toFixed(2) : "—") +
     '</div></div><div class="reasons">' + result.reasonCodes.map(code => badge(code,"bad")).join("") + "</div>";
   set("pass", receipt ? receipt.gatesPassed + " / " + receipt.gatesTotal + " passed" : "");
   $("gates").innerHTML = (result?.checks || []).map(check =>

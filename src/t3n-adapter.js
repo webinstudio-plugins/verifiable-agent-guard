@@ -80,9 +80,13 @@ export function projectToT3nTenantMaps({ authority, telemetrySnapshot, defaultPo
   const revocationMap = buildT3nMapPrefix(tenantDid, T3N_MAP_NAMESPACES.revocations);
 
   const metrics = telemetrySnapshot?.metrics || {};
-  const recentFeed = Array.isArray(telemetrySnapshot?.recentAuditFeed)
-    ? telemetrySnapshot.recentAuditFeed
+  const dedicatedGuardFeed = Array.isArray(telemetrySnapshot?.recentGuardDecisions)
+    ? telemetrySnapshot.recentGuardDecisions
     : [];
+  const fallbackGuardFeed = Array.isArray(telemetrySnapshot?.recentAuditFeed)
+    ? telemetrySnapshot.recentAuditFeed.filter((item) => item.event === "GUARD_DECISION")
+    : [];
+  const recentGuardFeed = dedicatedGuardFeed.length > 0 ? dedicatedGuardFeed : fallbackGuardFeed;
 
   return {
     tenantDid,
@@ -109,10 +113,13 @@ export function projectToT3nTenantMaps({ authority, telemetrySnapshot, defaultPo
           (metrics.totalGuardEvaluations || 0) > 0
             ? formatT3nLedgerEntryKey(metrics.totalGuardEvaluations)
             : null,
-        recentEntries: recentFeed.slice(0, 5).map((item, idx) => ({
-          key: formatT3nLedgerEntryKey(Math.max(1, (metrics.totalGuardEvaluations || 1) - idx)),
+        recentEntries: recentGuardFeed.slice(0, 5).map((item, idx) => ({
+          key: formatT3nLedgerEntryKey(
+            Number.isFinite(item.ledgerSeq) ? item.ledgerSeq : Math.max(1, (metrics.totalGuardEvaluations || 1) - idx)
+          ),
           event: item.event,
           decision: item.decision,
+          receiptId: item.receiptId || null,
           agentDid: item.agentDid || null,
           actionHash: item.actionHash || null,
           timestamp: item.timestamp,

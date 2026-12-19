@@ -5,7 +5,7 @@
 [![Live Demo](https://img.shields.io/badge/Live_Demo-Cloudflare_Workers_%2B_KV-10B981?style=flat-square)](https://verifiable-agent-guard.thenthenthen.workers.dev)
 [![Demo Video](https://img.shields.io/badge/Demo_Video-1080p_MP4_(66s)-F59E0B?style=flat-square)](https://github.com/webinstudio-plugins/verifiable-agent-guard/releases/download/v1.1.0/verifiable-agent-guard-v1.1.0-demo.mp4)
 [![MCP Server](https://img.shields.io/badge/MCP-Streamable_HTTP_2025--03--26-38BDF8?style=flat-square)](https://verifiable-agent-guard.thenthenthen.workers.dev/mcp)
-[![Tests](https://img.shields.io/badge/Tests-56%2F56_Passing-10B981?style=flat-square)](tests/verifiable-agent-guard.test.js)
+[![Tests](https://img.shields.io/badge/Tests-68%2F68_Passing-10B981?style=flat-square)](tests/verifiable-agent-guard.test.js)
 [![License: MIT](https://img.shields.io/badge/License-MIT-slate?style=flat-square)](LICENSE)
 
 > Built by **Webin Studio (`145-65-00656`)** for the **Terminal 3 Build+Scale Agent Micro Grant** on DoraHacks.
@@ -118,6 +118,7 @@ Official MCP Registry ID: `io.github.webinstudio-plugins/verifiable-agent-guard`
 | `GET /api/dids` | Persistent public directory of Authority + all unique minted Agent `did:key` & `did:t3n` identifiers |
 | `GET /api/t3n/status` | Terminal 3 (`T3N`) enclave/portable mode status + `z:<tid>:policy` / `z:<tid>:ledger` map projections |
 | `GET /api/did/resolve?did=...` | Stateless W3C DID Core 1.0 Document resolution |
+| `GET /api/vc/status` | W3C BitstringStatusList metadata & live KV revocation lookup (`?credentialId=...`) |
 | `POST /api/vc/issue` | Issue Ed25519 W3C VC v2.0 + HKDF-salted Merkle commitment tree (zero raw PII on-wire) |
 | `POST /api/vc/verify` | Stateless Ed25519 VC verification (with KV + portable revocation check) |
 | `POST /api/vc/present` | Generate Holder-signed Zero-PII Selective Disclosure Verifiable Presentation |
@@ -135,7 +136,7 @@ Zero runtime npm dependencies — runs natively on **Node.js 20+** and **Cloudfl
 
 ```bash
 npm run check      # Syntax check all 8 ES modules
-npm test           # Run all 56 crypto, VC, firewall, T3N adapter, KV, MCP & HTTP tests
+npm test           # Run all 68 crypto, VC, firewall, T3N adapter, KV, MCP & HTTP tests
 npx wrangler dev   # Run locally on Cloudflare Workers runtime
 npx wrangler deploy # Deploy to Cloudflare Workers ($0/mo Free Tier + KV)
 ```

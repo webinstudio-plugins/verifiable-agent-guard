@@ -73,7 +73,7 @@ const PII_SECRET_RULES = [
   {
     code: "SECRET_API_TOKEN",
     label: "API key or bearer token",
-    regex: /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[0-9A-Za-z-]{16,})\b/g,
+    regex: /\b(?:sk-[A-Za-z0-9_-]{16,}|(?:pk|sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[0-9A-Za-z-]{16,})\b/g,
   },
   {
     code: "SECRET_JWT",
@@ -130,12 +130,13 @@ export function scanOutboundPiiAndSecrets(payload) {
     }
   }
 
-  // Payment Card PAN check with Luhn validation to eliminate false positives
+  // Payment Card PAN check with ISO/IEC 7812 IIN prefix + Luhn validation to avoid timestamp false positives
   const cardCandidates = serialized.match(/\b(?:\d[ -]*?){13,19}\b/g) || [];
   const validCards = [];
   for (const cand of cardCandidates) {
     const digits = cand.replace(/[^0-9]/g, "");
-    if (digits.length >= 13 && digits.length <= 19 && luhnValid(digits)) {
+    const plausibleIin = /^(?:[3-6]|222[1-9]|22[3-9]\d|2[3-6]\d\d|27[01]\d|2720)/.test(digits);
+    if (digits.length >= 13 && digits.length <= 19 && plausibleIin && luhnValid(digits)) {
       validCards.push(digits);
     }
   }
@@ -184,9 +185,53 @@ export function scanPromptInjection(payload) {
  * Verifies a previously issued Ed25519 Cryptographic Audit Receipt.
  */
 export async function verifyAuditReceipt(receipt) {
-  if (!receipt || !receipt.proof?.proofValue || !receipt.authorityDid) return false;
+  if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) return false;
+  if (receipt.schema !== "t3n-agent-audit-receipt/v1") return false;
+  if (!receipt.proof?.proofValue || typeof receipt.authorityDid !== "string") return false;
+  if (
+    typeof receipt.proof.verificationMethod === "string" &&
+    !receipt.proof.verificationMethod.startsWith(`${receipt.authorityDid}#`)
+  ) {
+    return false;
+  }
   const { proof, ...unsigned } = receipt;
+  if (typeof proof.payloadSha256 === "string") {
+    const expectedHash = await sha256Hex(canonicalize(unsigned));
+    if (proof.payloadSha256 !== expectedHash) return false;
+  }
   return verifyCanonicalObjectSignature(unsigned, proof.proofValue, receipt.authorityDid);
+}
+
+const CRYPTO_INTEGRITY_REASONS = new Set([
+  "MISSING_PRESENTATION",
+  "MISSING_CREDENTIAL",
+  "MALFORMED_CREDENTIAL_STRUCTURE",
+  "INVALID_ISSUER_DID",
+  "INVALID_ISSUER_SIGNATURE",
+  "HOLDER_SUBJECT_MISMATCH",
+  "INVALID_HOLDER_SIGNATURE",
+  "INVALID_MERKLE_DISCLOSURE_PROOF",
+]);
+
+function parseEstimatedUsd(rawUsd) {
+  if (rawUsd === undefined) return 0;
+  if (typeof rawUsd === "number") return rawUsd;
+  if (typeof rawUsd === "string" && rawUsd.trim() !== "") {
+    return Number(rawUsd.trim());
+  }
+  return Number.NaN;
+}
+
+function parseFirewallNowMs(nowIso) {
+  if (nowIso === null || nowIso === undefined || nowIso === "") return Date.now();
+  if (typeof nowIso !== "string") {
+    throw Object.assign(new Error("nowIso must be a valid ISO-8601 timestamp string"), { status: 400 });
+  }
+  const ms = Date.parse(nowIso);
+  if (!Number.isFinite(ms)) {
+    throw Object.assign(new Error("Invalid nowIso timestamp"), { status: 400 });
+  }
+  return ms;
 }
 
 /**
@@ -207,6 +252,7 @@ export async function authorizeAgentAction(
   customAuthority = null
 ) {
   const authority = customAuthority || (await getAuthorityIdentity(env));
+  const nowMs = parseFirewallNowMs(nowIso);
   const checks = [];
   const reasonCodes = [];
 
@@ -226,7 +272,8 @@ export async function authorizeAgentAction(
     });
     agentDid = vpResult.holderDid || presentation.holder || null;
     credentialId = vpResult.credentialId || presentation.verifiableCredential?.id || null;
-    verifiedPolicy = vpResult.disclosedClaims || {};
+    const cryptoTampered = (vpResult.reasons || []).some((r) => CRYPTO_INTEGRITY_REASONS.has(r));
+    verifiedPolicy = cryptoTampered ? {} : vpResult.disclosedClaims || {};
 
     checks.push({
       gate: 1,
@@ -302,10 +349,11 @@ export async function authorizeAgentAction(
   if (!scopeMatch) reasonCodes.push("SCOPE_NOT_AUTHORIZED");
 
   // GATE 4: Deterministic Spend-Cap Enforcement
-  const rawUsd = action?.estimatedUsd ?? 0;
-  const estimatedUsd = typeof rawUsd === "number" ? rawUsd : Number(rawUsd);
+  const estimatedUsd = parseEstimatedUsd(action?.estimatedUsd);
   const spendLimitUsd =
-    typeof verifiedPolicy?.spend_limit_usd === "number" ? verifiedPolicy.spend_limit_usd : null;
+    typeof verifiedPolicy?.spend_limit_usd === "number" && Number.isFinite(verifiedPolicy.spend_limit_usd)
+      ? verifiedPolicy.spend_limit_usd
+      : null;
   const validAmount = Number.isFinite(estimatedUsd) && estimatedUsd >= 0;
   const withinCap = validAmount && spendLimitUsd !== null && estimatedUsd <= spendLimitUsd;
   checks.push({
@@ -318,12 +366,24 @@ export async function authorizeAgentAction(
       ? "Verified spend_limit_usd claim missing from selective presentation"
       : `Action cost $${Number.isFinite(estimatedUsd) ? estimatedUsd.toFixed(2) : "NaN"} USD exceeds cap $${spendLimitUsd.toFixed(2)} USD`,
   });
-  if (!withinCap) reasonCodes.push(validAmount ? "SPEND_CAP_EXCEEDED" : "INVALID_SPEND_AMOUNT");
+  if (!withinCap) {
+    if (!validAmount) reasonCodes.push("INVALID_SPEND_AMOUNT");
+    else if (spendLimitUsd === null) reasonCodes.push("SPEND_LIMIT_MISSING");
+    else reasonCodes.push("SPEND_CAP_EXCEEDED");
+  }
 
-  // GATE 5: Outbound PII & Secret Exfiltration Firewall
+  // GATE 5: Outbound PII & Secret Exfiltration Firewall (scans toolArgs, payload, rationale & toolName)
   const piiAllowed = verifiedPolicy?.pii_allowed === true;
-  const piiScan = scanOutboundPiiAndSecrets(action?.toolArgs ?? action?.payload ?? {});
-  const piiGatePassed = piiAllowed ? !piiScan.findings.some((f) => f.code.startsWith("SECRET_")) : piiScan.clean;
+  const outboundSurface = {
+    toolName: action?.toolName || "",
+    toolArgs: action?.toolArgs ?? null,
+    payload: action?.payload ?? null,
+    rationale: action?.rationale || "",
+  };
+  const piiScan = scanOutboundPiiAndSecrets(outboundSurface);
+  const hasSecret = piiScan.findings.some((f) => f.code.startsWith("SECRET_"));
+  const hasPii = piiScan.findings.some((f) => f.code.startsWith("PII_"));
+  const piiGatePassed = piiAllowed ? !hasSecret : piiScan.clean;
   checks.push({
     gate: 5,
     name: "outbound_pii_secret_firewall",
@@ -334,14 +394,15 @@ export async function authorizeAgentAction(
     findings: piiScan.findings,
   });
   if (!piiGatePassed) {
-    const hasSecret = piiScan.findings.some((f) => f.code.startsWith("SECRET_"));
-    reasonCodes.push(hasSecret ? "SECRET_LEAK_DETECTED" : "PII_LEAK_DETECTED");
+    if (hasSecret) reasonCodes.push("SECRET_LEAK_DETECTED");
+    if (!piiAllowed && hasPii) reasonCodes.push("PII_LEAK_DETECTED");
   }
 
   // GATE 6: Deterministic Prompt-Injection & Policy-Override Firewall
   const injectionScan = scanPromptInjection({
     toolName: action?.toolName || "",
-    toolArgs: action?.toolArgs ?? action?.payload ?? {},
+    toolArgs: action?.toolArgs ?? null,
+    payload: action?.payload ?? null,
     rationale: action?.rationale || "",
   });
   checks.push({
@@ -357,7 +418,7 @@ export async function authorizeAgentAction(
 
   const uniqueReasons = [...new Set(reasonCodes)];
   const decision = uniqueReasons.length === 0 ? "ALLOW" : "DENY";
-  const timestamp = new Date(nowIso ? Date.parse(nowIso) : Date.now()).toISOString();
+  const timestamp = new Date(nowMs).toISOString();
 
   // Compute zero-PII SHA-256 fingerprint of the action without embedding raw sensitive args in receipt!
   const actionHash = await sha256Hex(

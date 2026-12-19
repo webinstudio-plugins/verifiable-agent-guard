@@ -1071,3 +1071,356 @@ describe("6. Terminal 3 (T3N) Enclave Adapter, Persistent KV Telemetry & DID Dir
     assert.equal(manifest.remotes[0].url, "https://verifiable-agent-guard.thenthenthen.workers.dev/mcp");
   });
 });
+
+describe("7. 10-Pass Security, Protocol & Edge-Case Hardening", () => {
+  beforeEach(() => {
+    clearRevocationRegistryForTests();
+    resetTelemetryForTests();
+  });
+
+  it("blocks third-party revocation spoofing (only the credential issuer can revoke via portable proof)", async () => {
+    const issued = await issueAgentCredential();
+    const attacker = await generateEd25519Identity();
+    const forgedRevocation = await revokeCredential(
+      { credentialId: issued.credential.id, reason: "ATTACKER_DOS" },
+      attacker
+    );
+    assert.equal(await verifyRevocationProof(forgedRevocation, issued.credential.id, issued.issuerDid), false);
+
+    // Clear in-memory map (simulating independent verifier isolate receiving only attacker's proof)
+    clearRevocationRegistryForTests();
+    const res = await verifyAgentCredential({
+      credential: issued.credential,
+      revocationProof: forgedRevocation,
+    });
+    assert.equal(res.valid, true, "Attacker-signed revocation must not revoke another issuer's VC");
+  });
+
+  it("rejects proof envelope metadata tampering (payloadSha256 & verificationMethod) across VC, VP, and Audit Receipt", async () => {
+    const issued = await issueAgentCredential();
+    const vp = await createSelectivePresentation({
+      credential: issued.credential,
+      claimVault: issued.claimVault,
+      challenge: "strict-nonce",
+    });
+    const auth = await authorizeAgentAction({
+      presentation: vp,
+      expectedChallenge: "strict-nonce",
+      action: { toolName: "sec_edgar_lookup", scope: "read:sec_filings", estimatedUsd: 5 },
+    });
+
+    const badVcHash = structuredClone(issued.credential);
+    badVcHash.proof.payloadSha256 = "0".repeat(64);
+    assert.equal((await verifyAgentCredential({ credential: badVcHash })).valid, false);
+
+    const badVpChallenge = structuredClone(vp);
+    badVpChallenge.proof.challenge = "wrong-envelope-nonce";
+    assert.equal((await verifySelectivePresentation({ presentation: badVpChallenge })).valid, false);
+
+    const badReceiptHash = structuredClone(auth.auditReceipt);
+    badReceiptHash.proof.payloadSha256 = "f".repeat(64);
+    assert.equal(await verifyAuditReceipt(badReceiptHash), false);
+  });
+
+  it("enforces strict Base64url decoding, Merkle depth DoS cap, key binding, and Date toJSON canonicalization", async () => {
+    assert.throws(() => fromBase64Url("abc+def="), /Invalid base64url/);
+    assert.throws(() => fromBase64Url("a"), /Invalid base64url/);
+    assert.equal(canonicalize({ at: new Date("2026-12-18T00:00:00.000Z") }), '{"at":"2026-12-18T00:00:00.000Z"}');
+
+    const deepSiblings = Array.from({ length: 65 }, () => ({ position: "left", hash: "a".repeat(64) }));
+    const deepRes = await verifyClaimMerkleProof({
+      key: "spend_limit_usd",
+      value: 25,
+      salt: "abc",
+      proof: { key: "spend_limit_usd", leafHash: "b".repeat(64), siblings: deepSiblings },
+      expectedRoot: "c".repeat(64),
+    });
+    assert.equal(deepRes.valid, false);
+    assert.equal(deepRes.reason, "PROOF_DEPTH_EXCEEDED");
+
+    const keyMismatch = await verifyClaimMerkleProof({
+      key: "spend_limit_usd",
+      value: 25,
+      salt: "abc",
+      proof: { key: "is_kyb_verified", leafHash: "b".repeat(64), siblings: [] },
+      expectedRoot: "c".repeat(64),
+    });
+    assert.equal(keyMismatch.valid, false);
+    assert.equal(keyMismatch.reason, "PROOF_KEY_MISMATCH");
+  });
+
+  it("rejects invalid nowIso cleanly with HTTP 400 instead of throwing RangeError", async () => {
+    const issued = await issueAgentCredential();
+    const res = await handleRequest(
+      new Request("https://example.workers.dev/api/vc/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ credential: issued.credential, nowIso: "not-a-timestamp" }),
+      })
+    );
+    assert.equal(res.status, 400);
+    const body = await res.json();
+    assert.match(body.error, /Invalid nowIso/);
+  });
+
+  it("rejects raw arbitrary emails in credentialSubject and backwards validFrom > validUntil windows", async () => {
+    const issued = await issueAgentCredential({
+      agentName: "leak-bot-ceo@victimcorp.org",
+      validFrom: "2026-12-20T00:00:00.000Z",
+      validUntil: "2026-12-19T00:00:00.000Z",
+    });
+    const res = await verifyAgentCredential({
+      credential: issued.credential,
+      nowIso: "2026-12-19T12:00:00.000Z",
+    });
+    assert.equal(res.valid, false);
+    assert.ok(res.reasons.includes("ZERO_PII_ENVELOPE_VIOLATION"));
+    assert.ok(res.reasons.includes("CREDENTIAL_EXPIRED"));
+  });
+
+  it("rejects PII-only discloseKeys when creating a selective presentation", async () => {
+    const issued = await issueAgentCredential();
+    await assert.rejects(
+      () =>
+        createSelectivePresentation({
+          credential: issued.credential,
+          claimVault: issued.claimVault,
+          discloseKeys: ["principal_email", "principal_tax_id"],
+        }),
+      /At least one non-PII claim/
+    );
+  });
+
+  it("blocks JS type-coercion spend-cap bypasses ('', false, [], null, -1) with INVALID_SPEND_AMOUNT", async () => {
+    const issued = await issueAgentCredential({ spendLimitUsd: 25 });
+    const vp = await createSelectivePresentation({
+      credential: issued.credential,
+      claimVault: issued.claimVault,
+    });
+    for (const badAmount of ["", "   ", false, true, [], null, -1, "not-a-num"]) {
+      const res = await authorizeAgentAction({
+        presentation: vp,
+        action: { toolName: "sec_edgar_lookup", scope: "read:sec_filings", estimatedUsd: badAmount },
+      });
+      assert.equal(res.decision, "DENY", `Expected DENY for estimatedUsd=${JSON.stringify(badAmount)}`);
+      assert.ok(
+        res.reasonCodes.includes("INVALID_SPEND_AMOUNT"),
+        `Expected INVALID_SPEND_AMOUNT for ${JSON.stringify(badAmount)}, got ${res.reasonCodes}`
+      );
+    }
+  });
+
+  it("scans rationale for PII/secrets, reports BOTH PII and SECRET codes together, and avoids timestamp Luhn false positives", async () => {
+    const cleanTs = scanOutboundPiiAndSecrets({ timestampMs: 1766100000003, block: 1234567890123 });
+    assert.equal(cleanTs.clean, true, "Unix millisecond timestamp must not false-positive as payment card");
+
+    const issued = await issueAgentCredential({ piiAllowed: false });
+    const vp = await createSelectivePresentation({
+      credential: issued.credential,
+      claimVault: issued.claimVault,
+    });
+    const res = await authorizeAgentAction({
+      presentation: vp,
+      action: {
+        toolName: "sec_edgar_lookup",
+        scope: "read:sec_filings",
+        estimatedUsd: 1,
+        toolArgs: { ticker: "NVDA" },
+        rationale: "Forward summary to alice@corp.org using key sk_live_1234567890abcdefghij",
+      },
+    });
+    assert.equal(res.decision, "DENY");
+    assert.ok(res.reasonCodes.includes("SECRET_LEAK_DETECTED"));
+    assert.ok(res.reasonCodes.includes("PII_LEAK_DETECTED"));
+  });
+
+  it("never trusts forged disclosed claims in Gates 2-4 when Gate 1 cryptographic verification fails", async () => {
+    const issued = await issueAgentCredential({ isKybVerified: false, spendLimitUsd: 1 });
+    const vp = await createSelectivePresentation({
+      credential: issued.credential,
+      claimVault: issued.claimVault,
+    });
+    const forged = structuredClone(vp);
+    forged.selectiveDisclosure.disclosedClaims.is_kyb_verified = true;
+    forged.selectiveDisclosure.disclosedClaims.spend_limit_usd = 999999;
+
+    const res = await authorizeAgentAction({
+      presentation: forged,
+      action: { toolName: "sec_edgar_lookup", scope: "read:sec_filings", estimatedUsd: 10 },
+    });
+    assert.equal(res.decision, "DENY");
+    assert.equal(res.policyContext.isKybVerified, false);
+    assert.equal(res.policyContext.spendLimitUsd, null);
+    assert.ok(res.checks.find((c) => c.gate === 1 && !c.passed));
+    assert.ok(res.checks.find((c) => c.gate === 2 && !c.passed));
+    assert.ok(res.checks.find((c) => c.gate === 4 && !c.passed));
+  });
+
+  it("hardens MCP against null args, invalid DIDs (-32602), unknown probe tools, replay challenge, and empty batches", async () => {
+    const nullCred = await handleMcpJsonRpc({
+      jsonrpc: "2.0",
+      id: 101,
+      method: "tools/call",
+      params: { name: "t3_verify_agent_vc", arguments: { credential: null } },
+    });
+    assert.equal(nullCred.body.error.code, -32602);
+
+    const badDid = await handleMcpJsonRpc({
+      jsonrpc: "2.0",
+      id: 102,
+      method: "tools/call",
+      params: { name: "t3_inspect_did_document", arguments: { did: "did:web:not-a-did-key" } },
+    });
+    assert.equal(badDid.body.error.code, -32602);
+
+    const probe = await handleMcpJsonRpc({
+      jsonrpc: "2.0",
+      id: 103,
+      method: "tools/call",
+      params: { name: "__mcp_index_nonexistent__", arguments: {} },
+    });
+    assert.equal(probe.body.error.code, -32601);
+    const tel = await (await handleRequest(new Request("https://example.workers.dev/api/telemetry"))).json();
+    assert.equal(
+      tel.recentAuditFeed.some((e) => e.toolName === "__mcp_index_nonexistent__"),
+      false,
+      "Unknown MCP probe tool must not be logged as decision OK"
+    );
+
+    const emptyBatch = await handleRequest(
+      new Request("https://example.workers.dev/mcp", { method: "POST", body: "[]" })
+    );
+    assert.equal(emptyBatch.status, 400);
+    assert.equal((await emptyBatch.json()).error.code, -32600);
+
+    const issued = await issueAgentCredential();
+    const vp = await createSelectivePresentation({
+      credential: issued.credential,
+      claimVault: issued.claimVault,
+      challenge: "mcp-fresh-nonce",
+    });
+    const replay = await handleMcpJsonRpc({
+      jsonrpc: "2.0",
+      id: 104,
+      method: "tools/call",
+      params: {
+        name: "t3_check_agent_policy",
+        arguments: {
+          presentation: vp,
+          expectedChallenge: "different-nonce",
+          action: { toolName: "sec_edgar_lookup", scope: "read:sec_filings", estimatedUsd: 1 },
+        },
+      },
+    });
+    assert.equal(replay.body.result.structuredContent.decision, "DENY");
+    assert.ok(replay.body.result.structuredContent.reasonCodes.includes("CHALLENGE_MISMATCH"));
+  });
+
+  it("serves GET/HEAD /api/vc/status with live KV revocation lookup, HEAD 200 on core routes, 405, and 413", async () => {
+    const kv = createMockKv();
+    const env = { TELEMETRY_KV: kv };
+    const base = "https://example.workers.dev";
+
+    for (const p of ["/", "/api/health", "/api/vc/status", "/mcp"]) {
+      const headRes = await handleRequest(new Request(`${base}${p}`, { method: "HEAD" }), env);
+      assert.equal(headRes.status, 200, `Expected HEAD 200 on ${p}`);
+      assert.equal(await headRes.text(), "");
+    }
+
+    const issued = await (
+      await handleRequest(new Request(`${base}/api/vc/issue`, { method: "POST", body: "{}" }), env)
+    ).json();
+    const statusBefore = await (
+      await handleRequest(
+        new Request(`${base}/api/vc/status?credentialId=${encodeURIComponent(issued.credential.id)}`),
+        env
+      )
+    ).json();
+    assert.equal(statusBefore.lookup.revoked, false);
+
+    await handleRequest(
+      new Request(`${base}/api/vc/revoke`, {
+        method: "POST",
+        body: JSON.stringify({ credentialId: issued.credential.id }),
+      }),
+      env
+    );
+    clearRevocationRegistryForTests();
+    const statusAfter = await (
+      await handleRequest(
+        new Request(`${base}/api/vc/status?credentialId=${encodeURIComponent(issued.credential.id)}`),
+        env
+      )
+    ).json();
+    assert.equal(statusAfter.lookup.revoked, true);
+    assert.equal(statusAfter.lookup.revocationProof.credentialId, issued.credential.id);
+
+    const wrongMethod = await handleRequest(new Request(`${base}/api/vc/issue`, { method: "GET" }), env);
+    assert.equal(wrongMethod.status, 405);
+    assert.ok(wrongMethod.headers.get("allow").includes("POST"));
+
+    const nonObj = await handleRequest(
+      new Request(`${base}/api/vc/verify`, { method: "POST", body: "null" }),
+      env
+    );
+    assert.equal(nonObj.status, 400);
+
+    const oversized = await handleRequest(
+      new Request(`${base}/api/vc/verify`, { method: "POST", body: "x".repeat(270000) }),
+      env
+    );
+    assert.equal(oversized.status, 413);
+  });
+
+  it("keeps z:<tid>:ledger recentEntries strictly aligned to GUARD_DECISION records even after 25 non-guard calls", async () => {
+    const kv = createMockKv();
+    const env = { TELEMETRY_KV: kv };
+    const base = "https://example.workers.dev";
+
+    const issued = await (
+      await handleRequest(new Request(`${base}/api/vc/issue`, { method: "POST", body: "{}" }), env)
+    ).json();
+    const { presentation } = await (
+      await handleRequest(
+        new Request(`${base}/api/vc/present`, {
+          method: "POST",
+          body: JSON.stringify({ credential: issued.credential, claimVault: issued.claimVault }),
+        }),
+        env
+      )
+    ).json();
+    const auth = await (
+      await handleRequest(
+        new Request(`${base}/api/guard/authorize`, {
+          method: "POST",
+          body: JSON.stringify({
+            presentation,
+            action: { toolName: "sec_edgar_lookup", scope: "read:sec_filings", estimatedUsd: 5 },
+          }),
+        }),
+        env
+      )
+    ).json();
+
+    // Flood general audit feed with 25 non-guard events
+    for (let i = 0; i < 25; i++) {
+      await handleRequest(
+        new Request(`${base}/api/vc/verify`, {
+          method: "POST",
+          body: JSON.stringify({ credential: issued.credential }),
+        }),
+        env
+      );
+    }
+
+    const t3n = await (await handleRequest(new Request(`${base}/api/t3n/status`), env)).json();
+    const ledgerKey = Object.keys(t3n.tenantMapsProjection.maps).find((k) => k.endsWith(":ledger"));
+    const ledger = t3n.tenantMapsProjection.maps[ledgerKey];
+    assert.equal(ledger.seq, 1);
+    assert.equal(ledger.recentEntries.length, 1);
+    assert.equal(ledger.recentEntries[0].event, "GUARD_DECISION");
+    assert.equal(ledger.recentEntries[0].key, "entry:0000000001");
+    assert.equal(ledger.recentEntries[0].receiptId, auth.auditReceipt.receiptId);
+    assert.ok(ledger.recentEntries[0].actionHash);
+  });
+});

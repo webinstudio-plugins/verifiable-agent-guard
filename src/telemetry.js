@@ -10,6 +10,7 @@
 
 const TELEMETRY_KV_KEY = "vag:telemetry:v1";
 const MAX_RECENT = 24;
+const MAX_RECENT_GUARD = 12;
 const MAX_DID_RECORDS = 200;
 
 function createEmptyState() {
@@ -36,6 +37,7 @@ function createEmptyState() {
     },
     mcpCalls: 0,
     recentReceipts: [],
+    recentGuardDecisions: [],
   };
 }
 
@@ -64,6 +66,9 @@ function normalizeState(raw) {
         : {}),
     },
     recentReceipts: Array.isArray(raw.recentReceipts) ? raw.recentReceipts.slice(0, MAX_RECENT) : [],
+    recentGuardDecisions: Array.isArray(raw.recentGuardDecisions)
+      ? raw.recentGuardDecisions.slice(0, MAX_RECENT_GUARD)
+      : [],
   };
 }
 
@@ -238,24 +243,31 @@ export async function recordGuardDecision(result, env = null) {
   if (r?.agentDid && r.agentDid !== "did:key:unknown") {
     addUniqueDid(s, r.agentDid, { credentialId: r.credentialId });
   }
-  pushRecent(s, {
+  const seq = s.guardAllowed + s.guardDenied;
+  const guardEntry = {
     event: "GUARD_DECISION",
     decision: result.decision,
+    ledgerSeq: seq,
     receiptId: r?.receiptId,
     agentDid: r?.agentDid,
     toolName: r?.toolName,
     reasonCodes: result.reasonCodes,
     actionHash: r?.actionHash?.slice(0, 16),
     timestamp: r?.timestamp || new Date().toISOString(),
-  });
+  };
+  pushRecent(s, guardEntry);
+  s.recentGuardDecisions.unshift(guardEntry);
+  if (s.recentGuardDecisions.length > MAX_RECENT_GUARD) {
+    s.recentGuardDecisions.length = MAX_RECENT_GUARD;
+  }
   await persistState(s, env);
-  return s.guardAllowed + s.guardDenied;
+  return seq;
 }
 
-export async function recordMcpCall(method, toolName = null, env = null) {
+export async function recordMcpCall(method, toolName = null, env = null, { logToFeed = true } = {}) {
   const s = await loadState(env);
   s.mcpCalls += 1;
-  if (toolName) {
+  if (toolName && logToFeed) {
     pushRecent(s, {
       event: "MCP_TOOL_CALL",
       decision: "OK",
@@ -287,6 +299,7 @@ export async function getTelemetrySnapshot(env = null) {
     },
     blocksByCategory: { ...s.blocksByCategory },
     recentAuditFeed: s.recentReceipts.slice(0, 14),
+    recentGuardDecisions: s.recentGuardDecisions.slice(0, 8),
   };
 }
 

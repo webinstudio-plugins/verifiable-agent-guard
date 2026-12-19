@@ -51,7 +51,7 @@ export function toBase64Url(bytes) {
 }
 
 export function fromBase64Url(str) {
-  if (typeof str !== "string" || str.length === 0) {
+  if (typeof str !== "string" || str.length === 0 || str.length % 4 === 1 || !/^[A-Za-z0-9_-]+$/.test(str)) {
     throw new Error("Invalid base64url string");
   }
   const padded = str.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (str.length % 4)) % 4);
@@ -135,6 +135,9 @@ export function canonicalize(value) {
   if (value === null || typeof value !== "object") {
     return JSON.stringify(value);
   }
+  if (typeof value.toJSON === "function") {
+    return canonicalize(value.toJSON());
+  }
   if (Array.isArray(value)) {
     return "[" + value.map((item) => canonicalize(item === undefined ? null : item)).join(",") + "]";
   }
@@ -211,7 +214,11 @@ export function didKeyToPublicKeyBytes(did) {
   if (typeof did !== "string" || !did.startsWith("did:key:z")) {
     throw new Error("Invalid did:key format — expected did:key:z...");
   }
-  const multibasePart = did.split("#")[0].slice("did:key:z".length);
+  const parts = did.split("#");
+  if (parts.length > 2) {
+    throw new Error("Invalid did:key format — unexpected fragment separator");
+  }
+  const multibasePart = parts[0].slice("did:key:z".length);
   const decoded = decodeBase58(multibasePart);
   if (decoded.length !== 34 || decoded[0] !== 0xed || decoded[1] !== 0x01) {
     throw new Error("Unsupported did:key multicodec — expected Ed25519 (0xed01)");
@@ -420,8 +427,22 @@ export function extractMerkleProof(tree, claimKey) {
  * Independently verifies a single disclosed claim against the signed `claimsMerkleRoot`.
  */
 export async function verifyClaimMerkleProof({ key, value, salt, proof, expectedRoot }) {
-  if (!proof || !Array.isArray(proof.siblings) || typeof salt !== "string" || typeof expectedRoot !== "string") {
+  if (
+    !proof ||
+    typeof proof !== "object" ||
+    !Array.isArray(proof.siblings) ||
+    typeof salt !== "string" ||
+    salt.length === 0 ||
+    typeof expectedRoot !== "string" ||
+    !/^[0-9a-f]{64}$/i.test(expectedRoot)
+  ) {
     return { valid: false, reason: "MALFORMED_PROOF" };
+  }
+  if (proof.key !== undefined && proof.key !== key) {
+    return { valid: false, reason: "PROOF_KEY_MISMATCH" };
+  }
+  if (proof.siblings.length > 64) {
+    return { valid: false, reason: "PROOF_DEPTH_EXCEEDED" };
   }
   const recomputedLeaf = await hashClaimLeaf(key, value, salt);
   if (recomputedLeaf !== proof.leafHash) {
@@ -429,7 +450,12 @@ export async function verifyClaimMerkleProof({ key, value, salt, proof, expected
   }
   let acc = recomputedLeaf;
   for (const step of proof.siblings) {
-    if (!step || typeof step.hash !== "string" || (step.position !== "left" && step.position !== "right")) {
+    if (
+      !step ||
+      typeof step.hash !== "string" ||
+      !/^[0-9a-f]{64}$/i.test(step.hash) ||
+      (step.position !== "left" && step.position !== "right")
+    ) {
       return { valid: false, reason: "INVALID_SIBLING_STEP" };
     }
     acc =
